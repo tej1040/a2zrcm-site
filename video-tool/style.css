@@ -19,9 +19,9 @@ button, a.btn {
 button.ghost { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
 button:disabled { opacity: .5; cursor: not-allowed; }
 .scene { background: #1e293b; border-radius: 10px; padding: 12px; margin-bottom: 10px; }
-.scene .meta { display: flex; gap: 8px; margin-bottom: 8px; }
-.scene .meta input { flex: 2; }
-.scene .meta select { flex: 1; }
+.scene .meta { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.scene .meta input { flex: 2 1 200px; }
+.scene .meta select { flex: 1 1 150px; }
 .scene textarea { min-height: 70px; }
 .scene .dur { color: #94a3b8; font-size: .8rem; margin-top: 4px; }
 progress { width: 100%; margin-top: 12px; }
