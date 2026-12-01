@@ -12,9 +12,9 @@ textarea, select, input {
 }
 .row { display: flex; gap: 12px; align-items: end; flex-wrap: wrap; margin-top: 12px; }
 label { display: flex; flex-direction: column; gap: 4px; font-size: .85rem; color: #94a3b8; flex: 1; min-width: 140px; }
-button {
+button, a.btn {
   background: #3b82f6; color: white; border: 0; border-radius: 8px;
-  padding: 10px 18px; font: inherit; cursor: pointer;
+  padding: 10px 18px; font: inherit; cursor: pointer; text-decoration: none; display: inline-block;
 }
 button.ghost { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
 button:disabled { opacity: .5; cursor: not-allowed; }
@@ -25,4 +25,8 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .scene textarea { min-height: 70px; }
 .scene .dur { color: #94a3b8; font-size: .8rem; margin-top: 4px; }
 progress { width: 100%; margin-top: 12px; }
-canvas { width: 100%; border-radius: 10px; background: #000; }
+canvas, video { width: 100%; display: block; border-radius: 10px; background: #000; }
+.scrubrow { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
+.scrubrow input[type=range] { padding: 0; height: 28px; background: transparent; border: 0; accent-color: #3b82f6; }
+.scrubrow span { white-space: nowrap; font-variant-numeric: tabular-nums; }
+#result { margin-top: 16px; }
