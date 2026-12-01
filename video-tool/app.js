@@ -10,7 +10,6 @@ Sunlight looks white, but it is really made of every color mixed together.
 # Scattering
 When sunlight hits the atmosphere, tiny air molecules scatter the short blue wavelengths far more than red ones.
 
-[visual: quote]
 So wherever you look in the sky, scattered blue light is reaching your eyes.`;
 
 const THEMES = {
@@ -19,8 +18,21 @@ const THEMES = {
   dark:   { bg: ["#1e293b", "#020617"], fg: "#e2e8f0", accent: "#38bdf8" },
 };
 
-const VISUALS = ["title", "bullets", "quote"];
-const STATE_KEY = "s2v:state:v3";
+const VISUALS = ["animation", "title", "bullets", "quote"];
+const MOTIF_NAMES = {
+  "": "Auto-pick from the words",
+  prism: "Light & colors",
+  scatter: "Light scattering",
+  sky: "Sky & landscape",
+  space: "Space & planets",
+  water: "Water & weather",
+  plant: "Plants & growth",
+  idea: "Ideas & learning",
+  chart: "Data & business",
+  network: "Tech & networks",
+  abstract: "Abstract",
+};
+const STATE_KEY = "s2v:state:v4";
 const LOAD_TIMEOUT = 10 * 60 * 1000;    // model download + init
 const GENERATE_TIMEOUT = 3 * 60 * 1000; // per scene
 
@@ -44,7 +56,7 @@ function saveState() {
       theme: $("theme").value,
       voice: $("voice").value,
       quality: $("quality").value,
-      scenes: scenes.map(({ title, text, visual }) => ({ title, text, visual })),
+      scenes: scenes.map(({ title, text, visual, motif }) => ({ title, text, visual, motif: motif || "" })),
     }));
   } catch (e) { /* private mode or quota: ignore */ }
 }
@@ -133,7 +145,8 @@ async function restore() {
   scenes = st.scenes.map((s) => ({
     title: String(s.title || ""),
     text: String(s.text || ""),
-    visual: VISUALS.includes(s.visual) ? s.visual : "title",
+    visual: VISUALS.includes(s.visual) ? s.visual : "animation",
+    motif: typeof s.motif === "string" && MOTIF_NAMES[s.motif] !== undefined ? s.motif : "",
   }));
   $("scenesSection").hidden = false;
   const keep = await attachCached();
@@ -151,26 +164,28 @@ function parseScript(raw) {
   const blocks = raw.trim().split(/\n\s*\n/).filter(Boolean);
   const out = [];
   for (const block of blocks) {
-    let title = "", visual = "title";
+    let title = "", visual = "animation", motif = "";
     const body = [];
     for (const line of block.split("\n")) {
       const t = line.trim();
       const tag = t.match(/^\[visual:\s*(\w+)\s*\]$/i);
+      const atag = t.match(/^\[animation:\s*(\w+)\s*\]$/i);
       if (tag) visual = tag[1].toLowerCase();
+      else if (atag) { visual = "animation"; if (MOTIF_NAMES[atag[1].toLowerCase()] !== undefined) motif = atag[1].toLowerCase(); }
       else if (t.startsWith("#")) title = t.replace(/^#+\s*/, "");
       else if (t) body.push(t);
     }
-    if (!VISUALS.includes(visual)) visual = "title";
+    if (!VISUALS.includes(visual)) visual = "animation";
     const text = body.join(" ");
     if (!text && !title) continue;
     // Long paragraphs: split into ~2-sentence scenes
     const sentences = text.match(/[^.!?]+[.!?]+|\S[^.!?]*$/g) || [text];
     if (sentences.length > 3) {
       for (let i = 0; i < sentences.length; i += 2) {
-        out.push({ title: i === 0 ? title : "", text: sentences.slice(i, i + 2).join(" ").trim(), visual });
+        out.push({ title: i === 0 ? title : "", text: sentences.slice(i, i + 2).join(" ").trim(), visual, motif });
       }
     } else {
-      out.push({ title, text, visual });
+      out.push({ title, text, visual, motif });
     }
   }
   return out;
@@ -185,22 +200,28 @@ function renderSceneList() {
     el.innerHTML = `
       <div class="meta">
         <input placeholder="Scene title (optional)">
-        <select>${VISUALS.map((v) => `<option>${v}</option>`).join("")}</select>
+        <select class="vis">${VISUALS.map((v) => `<option value="${v}">${v === "animation" ? "illustrated animation" : "text only: " + v}</option>`).join("")}</select>
+        <select class="mot">${Object.entries(MOTIF_NAMES).map(([k, n]) => `<option value="${k}">${n}</option>`).join("")}</select>
       </div>
       <textarea></textarea>
       <div class="dur"></div>`;
     const input = el.querySelector("input");
-    const sel = el.querySelector("select");
+    const sel = el.querySelector("select.vis");
+    const mot = el.querySelector("select.mot");
     const ta = el.querySelector("textarea");
     const dur = el.querySelector(".dur");
     input.value = s.title;
     sel.value = s.visual;
+    mot.value = s.motif || "";
+    mot.style.display = s.visual === "animation" ? "" : "none";
     ta.value = s.text;
     const refresh = () => {
-      dur.textContent = isFresh(s) ? `Voice length: ${s.duration.toFixed(1)}s` : "Voice not generated yet";
+      const m = s.visual === "animation" ? ` · Animation: ${MOTIF_NAMES[motifOf(s)] || motifOf(s)}` : "";
+      dur.textContent = (isFresh(s) ? `Voice length: ${s.duration.toFixed(1)}s` : "Voice not generated yet") + m;
     };
     input.oninput = (e) => { s.title = e.target.value; refresh(); saveSoon(); };
-    sel.onchange = (e) => { s.visual = e.target.value; saveSoon(); redraw(); };
+    sel.onchange = (e) => { s.visual = e.target.value; mot.style.display = s.visual === "animation" ? "" : "none"; refresh(); saveSoon(); redraw(); };
+    mot.onchange = (e) => { s.motif = e.target.value; refresh(); saveSoon(); redraw(); };
     ta.oninput = (e) => { s.text = e.target.value; refresh(); saveSoon(); };
     refresh();
     wrap.appendChild(el);
@@ -669,6 +690,581 @@ function drawSceneContent(seg, T, th) {
   ctx.restore();
 }
 
+// ---------- Illustrated animations ----------
+// Each scene gets a hand-built animated illustration. It is chosen from the words in the
+// scene (or set by the person), and its story unfolds along the voice-over (u = 0..1).
+const TAU = Math.PI * 2;
+
+const MOTIF_WORDS = {
+  prism:   /\b(sunlight|light|colou?rs?|rainbow|prism|spectrum|wavelengths?|white|refract\w*|reflect\w*|bright\w*|glow\w*|beam)\b/gi,
+  scatter: /\b(scatter\w*|atmospher\w*|molecules?|particles?|air|photons?|diffus\w*)\b/gi,
+  sky:     /\b(sky|skies|horizon|sunsets?|sunrises?|sunshine|look\w*|eyes?|view|daytime|landscape|hills?)\b/gi,
+  space:   /\b(space|planets?|earth|orbit\w*|moon|solar|galax\w*|stars?|universe|gravity|astronaut\w*|cosmos|comet\w*)\b/gi,
+  water:   /\b(rain\w*|water|oceans?|sea|rivers?|waves?|evaporat\w*|cycle|storms?|weather|flood\w*|clouds?|lakes?|drops?)\b/gi,
+  plant:   /\b(plants?|trees?|seeds?|leaf|leaves|photosynthesis|flowers?|garden\w*|forests?|grow|grows|growing|nature|farm\w*|crops?)\b/gi,
+  idea:    /\b(ideas?|think\w*|brain|learn\w*|knowledge|creativ\w*|innovat\w*|imagin\w*|solv\w*|mind|thought\w*|understand\w*|curious\w*|discover\w*|education|study|lesson)\b/gi,
+  chart:   /\b(growth|charts?|data|money|profits?|sales|revenue|business|markets?|stocks?|income|customers?|metrics|percent\w*|increase\w*|savings?|invest\w*|prices?|economy)\b/gi,
+  network: /\b(internet|networks?|connect\w*|digital|computers?|software|code|coding|ai|technology|online|web|websites?|servers?|apps?|phones?)\b/gi,
+};
+function detectMotif(s) {
+  const text = `${s.title || ""} ${s.text || ""}`;
+  let best = "abstract", score = 0;
+  for (const [name, re] of Object.entries(MOTIF_WORDS)) {
+    const n = (text.match(re) || []).length;
+    if (n > score) { score = n; best = name; }
+  }
+  return best;
+}
+function motifOf(s) {
+  if (s.motif) return s.motif;
+  const key = `${s.title}\u0000${s.text}`;
+  if (s._mk !== key) { s._mk = key; s._mv = detectMotif(s); }
+  return s._mv;
+}
+
+function glow(x, y, r, hex, a) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, rgba(hex, a)); g.addColorStop(1, rgba(hex, 0));
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+}
+function vgrad(stops) {
+  const g = ctx.createLinearGradient(0, 0, 0, LH);
+  stops.forEach(([o, c]) => g.addColorStop(o, c));
+  ctx.fillStyle = g; ctx.fillRect(0, 0, LW, LH);
+}
+function starfield(T, n, seed) {
+  for (let i = 0; i < n; i++) {
+    const x = rnd(i + seed) * LW, y = rnd(i + seed + 999) * LH * 0.85, r = 0.7 + rnd(i + seed + 1999) * 1.7;
+    ctx.fillStyle = `rgba(255,255,255,${0.25 + 0.6 * Math.abs(Math.sin(T * 1.3 + i))})`;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+  }
+}
+function sunAt(x, y, r, T) {
+  glow(x, y, r * 4.5, "#ffd84a", 0.32); glow(x, y, r * 2.2, "#fff2a8", 0.45);
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(T * 0.18);
+  ctx.strokeStyle = "rgba(255,226,102,0.65)"; ctx.lineWidth = 4; ctx.lineCap = "round";
+  for (let i = 0; i < 14; i++) {
+    const a = (i / 14) * TAU, r0 = r * 1.35, r1 = r * (1.75 + 0.35 * Math.sin(T * 2 + i * 1.7));
+    ctx.beginPath(); ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0); ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1); ctx.stroke();
+  }
+  ctx.restore();
+  const g = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.1, x, y, r);
+  g.addColorStop(0, "#fffbe0"); g.addColorStop(1, "#ffc93a");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+}
+function cloudAt(x, y, s, a, col = "255,255,255") {
+  ctx.fillStyle = `rgba(${col},${a})`;
+  [[0, 0, 30], [-36, 10, 22], [36, 8, 25], [66, 16, 16], [-62, 18, 15]].forEach(([dx, dy, r]) => {
+    ctx.beginPath(); ctx.arc(x + dx * s, y + dy * s, r * s, 0, TAU); ctx.fill();
+  });
+  rrect(x - 62 * s, y + 8 * s, 142 * s, 26 * s, 13 * s); ctx.fill();
+}
+function photon(x, y, dx, dy, hex, a) {
+  if (a <= 0.01) return;
+  const tx = x - dx * 46, ty = y - dy * 46;
+  const g = ctx.createLinearGradient(tx, ty, x, y);
+  g.addColorStop(0, rgba(hex, 0)); g.addColorStop(1, rgba(hex, 0.85 * a));
+  ctx.strokeStyle = g; ctx.lineWidth = 3.5; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(x, y); ctx.stroke();
+  glow(x, y, 15, hex, 0.7 * a);
+  ctx.fillStyle = rgba("#ffffff", a); ctx.beginPath(); ctx.arc(x, y, 3.2, 0, TAU); ctx.fill();
+}
+function label(text, x, y, a, align = "center") {
+  if (a <= 0.01) return;
+  ctx.save();
+  ctx.font = `600 17px ${SANS}`; ctx.textAlign = align; ctx.textBaseline = "middle";
+  if ("letterSpacing" in ctx) ctx.letterSpacing = "3px";
+  ctx.fillStyle = `rgba(255,255,255,${0.8 * a})`;
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+// 1) White light enters a prism and fans out into every color
+function drawPrism({ t, T }) {
+  vgrad([[0, "#050816"], [1, "#0d1438"]]);
+  starfield(T, 40, 11);
+  const S = [150, 290], H = [504, 262], E = [619, 268];
+  sunAt(110, 290, 36, T);
+  const b = easeOutCubic((t - 0.2) / 1.0);
+  ctx.save();
+  ctx.lineCap = "round"; ctx.strokeStyle = "#fff"; ctx.shadowColor = "rgba(255,255,255,0.9)"; ctx.shadowBlur = 24 * K; ctx.lineWidth = 12;
+  ctx.beginPath(); ctx.moveTo(S[0], S[1]); ctx.lineTo(S[0] + (H[0] - S[0]) * b, S[1] + (H[1] - S[1]) * b); ctx.stroke();
+  ctx.restore();
+  // little pulses travelling along the beam
+  for (let i = 0; i < 4 && b > 0.99; i++) {
+    const k = (T * 0.5 + i / 4) % 1;
+    glow(S[0] + (H[0] - S[0]) * k, S[1] + (H[1] - S[1]) * k, 16, "#ffffff", 0.9);
+  }
+  // glass
+  ctx.save();
+  ctx.beginPath(); ctx.moveTo(560, 150); ctx.lineTo(670, 370); ctx.lineTo(450, 370); ctx.closePath();
+  const pg = ctx.createLinearGradient(450, 150, 670, 370);
+  pg.addColorStop(0, "rgba(200,230,255,0.28)"); pg.addColorStop(1, "rgba(120,170,255,0.10)");
+  ctx.fillStyle = pg; ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.8)"; ctx.lineWidth = 3; ctx.lineJoin = "round"; ctx.stroke();
+  ctx.restore();
+  const ib = easeOutCubic((t - 1.1) / 0.4);
+  if (ib > 0) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,255,255,0.9)"; ctx.lineWidth = 9; ctx.lineCap = "round"; ctx.shadowColor = "#fff"; ctx.shadowBlur = 14 * K;
+    ctx.beginPath(); ctx.moveTo(H[0], H[1]); ctx.lineTo(H[0] + (E[0] - H[0]) * ib, H[1] + (E[1] - H[1]) * ib); ctx.stroke();
+    ctx.restore();
+  }
+  // the fan of colors
+  const cols = ["#ff2d2d", "#ff8a1f", "#ffe11f", "#3ddc4a", "#27b5ff", "#3b4bff", "#a043ff"];
+  const a0 = -0.03, step = 0.06;
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  cols.forEach((col, i) => {
+    const g = easeOutCubic((t - 1.5 - i * 0.12) / 0.9);
+    if (g <= 0) return;
+    const L = 820 * g, p1 = a0 + i * step, p2 = p1 + step;
+    ctx.fillStyle = rgba(col, 0.78 + 0.1 * Math.sin(T * 3 + i));
+    ctx.beginPath(); ctx.moveTo(E[0], E[1]);
+    ctx.lineTo(E[0] + Math.cos(p1) * L, E[1] + Math.sin(p1) * L);
+    ctx.lineTo(E[0] + Math.cos(p2) * L, E[1] + Math.sin(p2) * L);
+    ctx.closePath(); ctx.fill();
+  });
+  ctx.restore();
+  ctx.save();
+  ctx.strokeStyle = "rgba(255,255,255,0.4)"; ctx.lineWidth = 2; ctx.setLineDash([6, 26]); ctx.lineDashOffset = -T * 90;
+  const gAll = easeOutCubic((t - 1.6) / 1.2);
+  for (let i = 0; i <= 7 && gAll > 0; i++) {
+    const p = a0 + i * step;
+    ctx.beginPath(); ctx.moveTo(E[0], E[1]); ctx.lineTo(E[0] + Math.cos(p) * 820 * gAll, E[1] + Math.sin(p) * 820 * gAll); ctx.stroke();
+  }
+  ctx.restore();
+  glow(E[0], E[1], 40 + 6 * Math.sin(T * 5), "#ffffff", 0.5 * ib);
+  label("WHITE LIGHT", 300, 232, clamp01((t - 0.9) / 0.5));
+  label("EVERY COLOR", 1010, 205, clamp01((t - 2.6) / 0.5));
+}
+
+// 2) Sunlight hits the atmosphere: blue scatters everywhere, red goes straight on
+function drawScatter({ t, T, u }) {
+  vgrad([[0, "#020617"], [0.45, "#06173a"], [1, "#0a2a5e"]]);
+  starfield(T, 50, 300);
+  const cx = 640, cy = 1400, R = 880;
+  const gy = (x) => { const d = x - cx; return Math.abs(d) < R ? cy - Math.sqrt(R * R - d * d) : cy; };
+  let g = ctx.createRadialGradient(cx, cy, R - 10, cx, cy, R + 270);
+  g.addColorStop(0, rgba("#4db5ff", 0.5 + 0.3 * u)); g.addColorStop(1, rgba("#4db5ff", 0));
+  ctx.fillStyle = g; ctx.fillRect(0, 0, LW, LH);
+  ctx.fillStyle = "#04131f"; ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.fill();
+  ctx.strokeStyle = rgba("#7fd0ff", 0.55); ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.stroke();
+  sunAt(125, 140, 32, T);
+
+  // air molecules
+  for (let i = 0; i < 64; i++) {
+    const x = rnd(i + 3100) * LW, y = 300 + rnd(i + 3200) * 205;
+    ctx.fillStyle = "rgba(255,255,255,0.38)";
+    ctx.beginPath(); ctx.arc(x + 5 * Math.sin(T * 1.1 + i), y + 5 * Math.cos(T * 0.9 + i * 1.3), 2.2 + rnd(i + 3300) * 1.6, 0, TAU); ctx.fill();
+  }
+
+  const SX = 155, SY = 150;
+  for (let i = 0; i < 26; i++) {
+    if (t < 0.3 + i * 0.07) continue;
+    const r1 = rnd(i * 3 + 1), r2 = rnd(i * 3 + 2), r3 = rnd(i * 3 + 3), r4 = rnd(i + 77);
+    const H = [260 + r1 * 800, 310 + r2 * 190];
+    const per = 2.8 + r3 * 1.4, ph = ((T / per) + r4) % 1;
+    const dx = H[0] - SX, dy = H[1] - SY, len = Math.hypot(dx, dy), dir = [dx / len, dy / len];
+    if (ph < 0.45) {
+      const k = ph / 0.45;
+      photon(SX + dx * k, SY + dy * k, dir[0], dir[1], "#ffffff", 1);
+    } else {
+      const k = (ph - 0.45) / 0.55;
+      // warm light carries on to the ground
+      let gx = H[0] + dir[0] * (520 - H[1]) / dir[1], ge = gy(gx);
+      gx = H[0] + dir[0] * (ge - H[1]) / dir[1];
+      photon(H[0] + (gx - H[0]) * k, H[1] + (ge - H[1]) * k, dir[0], dir[1], "#ffb36b", 1 - 0.25 * k);
+      // blue light bounces off in a random direction
+      const ang = fract(r1 * 7.3 + r2 * 3.1) * TAU, sd = [Math.cos(ang), Math.sin(ang)], sl = 180 * easeOutCubic(k);
+      photon(H[0] + sd[0] * sl, H[1] + sd[1] * sl, sd[0], sd[1], "#4db5ff", 1 - k);
+      const ang2 = fract(r2 * 5.7 + r3 * 2.3 + 0.5) * TAU, sd2 = [Math.cos(ang2), Math.sin(ang2)], sl2 = 150 * easeOutCubic(k);
+      photon(H[0] + sd2[0] * sl2, H[1] + sd2[1] * sl2, sd2[0], sd2[1], "#4db5ff", 1 - k);
+      if (k < 0.4) {
+        ctx.strokeStyle = rgba("#7fd0ff", (1 - k / 0.4) * 0.8); ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(H[0], H[1], 6 + (k / 0.4) * 30, 0, TAU); ctx.stroke();
+      }
+    }
+  }
+  label("SUNLIGHT", 125, 205, clamp01((t - 0.4) / 0.5));
+  label("ATMOSPHERE", 34, 292, clamp01((t - 1.2) / 0.5), "left");
+}
+
+// 3) A person under the daytime sky; blue light arrives from every direction
+function drawSky({ t, T, u }) {
+  vgrad([[0, "#1b66c9"], [0.55, "#5db4f5"], [0.8, "#bfe6ff"], [1, "#e6f6ff"]]);
+  sunAt(1050, 160, 40, T);
+  [[0.1, 90, 1.3, 26], [0.5, 190, 1.7, 18], [0.78, 60, 1.0, 32], [0.3, 300, 1.1, 22]].forEach(([p, y, s, sp]) => {
+    cloudAt(((p * LW + T * sp) % (LW + 360)) - 180, y, s, 0.92);
+  });
+  ctx.fillStyle = "#4aa874"; ctx.beginPath(); ctx.moveTo(0, LH);
+  for (let x = 0; x <= LW; x += 20) ctx.lineTo(x, 430 + 22 * Math.sin(x * 0.006 + 0.8) + 14 * Math.sin(x * 0.013));
+  ctx.lineTo(LW, LH); ctx.fill();
+  ctx.fillStyle = "#2f8a58"; ctx.beginPath(); ctx.moveTo(0, LH);
+  for (let x = 0; x <= LW; x += 20) ctx.lineTo(x, 480 + 18 * Math.sin(x * 0.005 + 2));
+  ctx.lineTo(LW, LH); ctx.fill();
+
+  // the observer
+  const hx = 640, hy = 392;
+  ctx.fillStyle = "#1b2a41";
+  rrect(hx - 24, hy + 20, 48, 62, 16); ctx.fill();
+  ctx.beginPath(); ctx.arc(hx, hy, 23, 0, TAU); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(hx + 7, hy - 3, 7.5, 0, TAU); ctx.fill();
+  ctx.fillStyle = "#0b5fd0"; ctx.beginPath(); ctx.arc(hx + 8, hy - 5, 3.8, 0, TAU); ctx.fill();
+
+  // blue light travelling from all over the sky to the eyes
+  const n = 14;
+  for (let i = 0; i < n; i++) {
+    const a = clamp01((t - 0.5 - i * 0.12) / 0.5);
+    if (a <= 0) continue;
+    const px = 90 + (i * (LW - 180)) / (n - 1), py = 110 + 70 * Math.abs(Math.sin(i * 2.1)) + (i % 2) * 40;
+    const cxp = (px + hx) / 2, cyp = Math.min(py, hy) - 30;
+    ctx.save();
+    ctx.strokeStyle = `rgba(255,255,255,${0.22 * a})`; ctx.lineWidth = 2; ctx.setLineDash([4, 12]); ctx.lineDashOffset = -T * 40;
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.quadraticCurveTo(cxp, cyp, hx + 7, hy - 3); ctx.stroke();
+    ctx.restore();
+    for (let j = 0; j < 2; j++) {
+      const k = (T * 0.4 + i * 0.37 + j * 0.5) % 1, m = 1 - k;
+      const x = m * m * px + 2 * m * k * cxp + k * k * (hx + 7), y = m * m * py + 2 * m * k * cyp + k * k * (hy - 3);
+      glow(x, y, 17, "#0a4fc4", 0.55 * a);
+      ctx.fillStyle = `rgba(255,255,255,${0.95 * a})`; ctx.beginPath(); ctx.arc(x, y, 4, 0, TAU); ctx.fill();
+    }
+  }
+  ctx.strokeStyle = `rgba(255,255,255,${0.4 + 0.25 * Math.sin(T * 4)})`; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(hx + 7, hy - 3, 24 + 7 * Math.sin(T * 4), 0, TAU); ctx.stroke();
+}
+
+// 4) A little solar system
+function drawSpace({ T }) {
+  vgrad([[0, "#02030b"], [1, "#0a0f2a"]]);
+  glow(980, 180, 300, "#7c3aed", 0.2); glow(1100, 470, 260, "#0ea5e9", 0.16); glow(220, 430, 240, "#ec4899", 0.1);
+  starfield(T, 110, 500);
+  const cx = 470, cy = 300;
+  const P = [
+    { rx: 120, sp: 1.3, r: 6, col: "#b8a99a" }, { rx: 185, sp: 0.95, r: 10, col: "#e6c27a" },
+    { rx: 270, sp: 0.62, r: 13, earth: true }, { rx: 350, sp: 0.42, r: 9, col: "#d9633b" },
+    { rx: 435, sp: 0.28, r: 17, col: "#d8b27a", ring: true },
+  ];
+  ctx.strokeStyle = "rgba(255,255,255,0.13)"; ctx.lineWidth = 1.5;
+  P.forEach((p) => { ctx.beginPath(); ctx.ellipse(cx, cy, p.rx, p.rx * 0.3, 0, 0, TAU); ctx.stroke(); });
+  const pos = P.map((p, i) => { const a = T * p.sp * 0.9 + i * 1.7; return [cx + Math.cos(a) * p.rx, cy + Math.sin(a) * p.rx * 0.3, Math.sin(a)]; });
+  const planet = (p, x, y) => {
+    if (p.earth) {
+      ctx.save(); ctx.beginPath(); ctx.arc(x, y, p.r, 0, TAU); ctx.clip();
+      const g = ctx.createRadialGradient(x - 4, y - 4, 2, x, y, p.r); g.addColorStop(0, "#7cc4ff"); g.addColorStop(1, "#0a3d91");
+      ctx.fillStyle = g; ctx.fillRect(x - p.r, y - p.r, p.r * 2, p.r * 2);
+      ctx.fillStyle = "#3fae5a";
+      const o = ((T * 6) % 40) - 20;
+      ctx.beginPath(); ctx.ellipse(x + o, y - 2, 6, 4, 0.4, 0, TAU); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(x + o + 20, y + 3, 5, 3, 0, 0, TAU); ctx.fill();
+      ctx.restore();
+      const ma = T * 2.4;
+      ctx.fillStyle = "#cfd3da"; ctx.beginPath(); ctx.arc(x + Math.cos(ma) * 26, y + Math.sin(ma) * 9, 3.6, 0, TAU); ctx.fill();
+    } else {
+      if (p.ring) { ctx.strokeStyle = "rgba(230,200,150,0.7)"; ctx.lineWidth = 3; ctx.beginPath(); ctx.ellipse(x, y, p.r * 1.9, p.r * 0.5, -0.3, 0, TAU); ctx.stroke(); }
+      const g = ctx.createRadialGradient(x - p.r * 0.3, y - p.r * 0.3, 1, x, y, p.r); g.addColorStop(0, "#ffffff"); g.addColorStop(0.25, p.col); g.addColorStop(1, "#1a1a26");
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, p.r, 0, TAU); ctx.fill();
+    }
+  };
+  P.forEach((p, i) => { if (pos[i][2] < 0) planet(p, pos[i][0], pos[i][1]); });
+  sunAt(cx, cy, 44, T);
+  P.forEach((p, i) => { if (pos[i][2] >= 0) planet(p, pos[i][0], pos[i][1]); });
+  const k = ((T + 1) % 6) / 6;
+  if (k < 0.16) {
+    const p = k / 0.16, x = 1200 - p * 520, y = 50 + p * 250;
+    const g = ctx.createLinearGradient(x + 130, y - 56, x, y); g.addColorStop(0, "rgba(255,255,255,0)"); g.addColorStop(1, "rgba(255,255,255,0.9)");
+    ctx.strokeStyle = g; ctx.lineWidth = 3; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(x + 130, y - 56); ctx.lineTo(x, y); ctx.stroke();
+  }
+}
+
+// 5) Rain, sea and evaporation
+function drawWater({ t, T }) {
+  vgrad([[0, "#4d7ea8"], [0.6, "#a9cbe3"], [1, "#d6e8f3"]]);
+  sunAt(1100, 160, 32, T);
+  const seaY = 470;
+  const grow = 0.6 + 1.0 * easeOutCubic((t - 1) / 3);
+  cloudAt(930, 205, grow, 0.95);
+  cloudAt(330, 150, 2.3, 0.97, "98,112,132");
+  cloudAt(420, 120, 1.5, 0.97, "112,126,146");
+  for (let i = 0; i < 46; i++) {
+    const x = 190 + rnd(i) * 340, per = 0.7 + rnd(i + 30) * 0.5, ph = ((T / per) + rnd(i + 60)) % 1;
+    const y = 235 + ph * (seaY - 235);
+    ctx.strokeStyle = "rgba(235,248,255,1)"; ctx.lineWidth = 3.2; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - 5, y + 22); ctx.stroke();
+  }
+  ["#2b7bb9", "#1f639c", "#164d80"].forEach((col, L) => {
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(0, LH);
+    for (let x = 0; x <= LW; x += 16) ctx.lineTo(x, seaY + 16 * L + 8 * Math.sin(x * 0.012 + T * (1.2 + L * 0.4) + L * 2));
+    ctx.lineTo(LW, LH); ctx.fill();
+  });
+  for (let i = 0; i < 46; i++) {
+    const x = 190 + rnd(i) * 340, per = 0.7 + rnd(i + 30) * 0.5, ph = ((T / per) + rnd(i + 60)) % 1;
+    if (ph > 0.9) {
+      const k = (ph - 0.9) / 0.1;
+      ctx.strokeStyle = `rgba(220,240,255,${1 - k})`; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(x, seaY + 4, 4 + k * 16, 2 + k * 5, 0, 0, TAU); ctx.stroke();
+    }
+  }
+  for (let i = 0; i < 18; i++) {
+    const ph = (T * 0.16 + rnd(i + 500)) % 1, x0 = 760 + rnd(i + 600) * 340;
+    const x = x0 + Math.sin(ph * 9 + rnd(i + 700) * 6) * 12, y = seaY - 6 - ph * 220;
+    ctx.fillStyle = `rgba(255,255,255,${Math.sin(ph * Math.PI) * 0.85})`;
+    ctx.beginPath(); ctx.arc(x, y, 5, 0, TAU); ctx.fill();
+  }
+}
+
+// 6) A seed grows into a flower using sunlight
+function drawPlant({ t, T, u }) {
+  vgrad([[0, "#9fdcff"], [0.7, "#e8f8ff"], [1, "#f4fff0"]]);
+  sunAt(190, 165, 38, T);
+  const ground = 470, bx = 640;
+  ctx.fillStyle = "#4caf50"; ctx.fillRect(0, ground, LW, 16);
+  ctx.fillStyle = "#7a4a26"; ctx.fillRect(0, ground + 16, LW, LH);
+  for (let i = 0; i < 40; i++) { ctx.fillStyle = "rgba(60,30,10,0.35)"; ctx.beginPath(); ctx.arc(rnd(i + 900) * LW, ground + 30 + rnd(i + 950) * 200, 3 + rnd(i) * 4, 0, TAU); ctx.fill(); }
+  const g = easeInOut(clamp01((u - 0.04) / 0.78));
+  const stem = (s) => [bx + 22 * Math.sin(s * 2.2 + T * 0.9) * s, ground - 300 * s];
+  if (g < 0.06) {
+    ctx.fillStyle = "#8a5a2b"; ctx.beginPath(); ctx.ellipse(bx, ground + 20, 14, 9, 0.3, 0, TAU); ctx.fill();
+  }
+  if (g > 0.001) {
+    ctx.strokeStyle = "#2e9d4a"; ctx.lineWidth = 10; ctx.lineCap = "round"; ctx.lineJoin = "round";
+    ctx.beginPath();
+    for (let i = 0; i <= 30; i++) { const [x, y] = stem((g * i) / 30); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); }
+    ctx.stroke();
+  }
+  [0.3, 0.5, 0.7].forEach((f, i) => {
+    if (g < f) return;
+    const sc = easeOutBack((g - f) / 0.18), side = i % 2 ? 1 : -1, [px, py] = stem(f);
+    ctx.save();
+    ctx.strokeStyle = `rgba(255,224,102,${0.55 * clamp01(sc)})`; ctx.lineWidth = 3; ctx.setLineDash([10, 14]); ctx.lineDashOffset = -T * 70;
+    ctx.beginPath(); ctx.moveTo(190, 165); ctx.lineTo(px + side * 40, py); ctx.stroke();
+    ctx.restore();
+    ctx.save();
+    ctx.translate(px, py); ctx.rotate(side * -0.5); ctx.scale(sc, sc);
+    ctx.fillStyle = "#3cb371"; ctx.beginPath(); ctx.ellipse(side * 38, 0, 40, 15, 0, 0, TAU); ctx.fill();
+    ctx.strokeStyle = "#1f7a44"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(side * 74, 0); ctx.stroke();
+    ctx.restore();
+  });
+  if (g > 0.9) {
+    const bl = easeOutBack((g - 0.9) / 0.1), [px, py] = stem(g);
+    ctx.save(); ctx.translate(px, py - 4);
+    for (let i = 0; i < 8; i++) { ctx.save(); ctx.rotate((i / 8) * TAU + T * 0.15); ctx.fillStyle = "#ff6fae"; ctx.beginPath(); ctx.ellipse(0, -26 * bl, 11 * bl, 22 * bl, 0, 0, TAU); ctx.fill(); ctx.restore(); }
+    ctx.fillStyle = "#ffd84a"; ctx.beginPath(); ctx.arc(0, 0, 13 * bl, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+  if (g > 0.45) {
+    for (let i = 0; i < 9; i++) {
+      const ph = (T * 0.25 + i / 9) % 1, [px, py] = stem(0.5);
+      ctx.strokeStyle = `rgba(255,255,255,${Math.sin(ph * Math.PI) * 0.9})`; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(px + 40 + ph * 140 + 8 * Math.sin(ph * 10 + i), py - ph * 150, 5 + (i % 3), 0, TAU); ctx.stroke();
+    }
+  }
+}
+
+// 7) A lightbulb switches on, gears turn
+function drawIdea({ t, T }) {
+  vgrad([[0, "#120a2e"], [1, "#2a1060"]]);
+  starfield(T, 60, 800);
+  const on = easeOutCubic((t - 0.5) / 0.7) * (0.93 + 0.07 * Math.sin(T * 9)), bx = 640, by = 270;
+  glow(bx, by, 330 * on + 1, "#ffd84a", 0.42 * on); glow(bx, by, 150, "#fff2a8", 0.35 * on);
+  ctx.save(); ctx.translate(bx, by); ctx.rotate(T * 0.3); ctx.lineCap = "round";
+  for (let i = 0; i < 18; i++) {
+    const a = (i / 18) * TAU, r1 = 150 + 40 * Math.sin(T * 3 + i);
+    ctx.strokeStyle = `rgba(255,226,102,${0.7 * on})`; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(Math.cos(a) * 112, Math.sin(a) * 112); ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1); ctx.stroke();
+  }
+  ctx.restore();
+  for (let i = 0; i < 3; i++) {
+    const ph = (T * 0.4 + i / 3) % 1;
+    ctx.strokeStyle = `rgba(253,224,71,${(1 - ph) * 0.35 * on})`; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(bx, by, 100 + ph * 230, 0, TAU); ctx.stroke();
+  }
+  ctx.fillStyle = "#9aa4b8"; rrect(bx - 38, by + 70, 76, 40, 8); ctx.fill();
+  ctx.fillStyle = "#7b8499"; rrect(bx - 32, by + 106, 64, 16, 6); ctx.fill();
+  ctx.fillStyle = "#636b80"; rrect(bx - 24, by + 122, 48, 12, 6); ctx.fill();
+  const bg = ctx.createRadialGradient(bx - 20, by - 25, 8, bx, by, 92);
+  bg.addColorStop(0, `rgba(255,250,215,${0.35 + 0.6 * on})`); bg.addColorStop(1, `rgba(255,214,90,${0.15 + 0.4 * on})`);
+  ctx.fillStyle = bg; ctx.beginPath(); ctx.arc(bx, by, 88, 0, TAU); ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.65)"; ctx.lineWidth = 3; ctx.stroke();
+  ctx.save();
+  ctx.strokeStyle = on > 0.2 ? "#ffcf3a" : "#8a8fa3"; ctx.lineWidth = 4; ctx.lineJoin = "round"; ctx.shadowColor = "#ffd84a"; ctx.shadowBlur = 16 * on * K;
+  ctx.beginPath(); ctx.moveTo(bx - 22, by + 72); ctx.lineTo(bx - 22, by + 20); ctx.lineTo(bx - 10, by + 4); ctx.lineTo(bx, by + 24); ctx.lineTo(bx + 10, by + 4); ctx.lineTo(bx + 22, by + 20); ctx.lineTo(bx + 22, by + 72); ctx.stroke();
+  ctx.restore();
+  const gear = (x, y, r, teeth, rot, col) => {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+    ctx.beginPath();
+    for (let i = 0; i < teeth * 2; i++) { const a = (i / (teeth * 2)) * TAU, rr = i % 2 ? r : r * 1.22; ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); }
+    ctx.closePath(); ctx.fillStyle = col; ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.35)"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#1c0f45"; ctx.beginPath(); ctx.arc(0, 0, r * 0.4, 0, TAU); ctx.fill();
+    ctx.restore();
+  };
+  const ga = clamp01((t - 0.2) / 0.5);
+  gear(350, 390, 62, 10, T * 0.6, rgba("#a78bfa", 0.6 * ga));
+  gear(930, 390, 50, 9, -T * 0.75 + 0.2, rgba("#38bdf8", 0.55 * ga));
+  gear(280, 470, 34, 8, -T * 1.1, rgba("#f472b6", 0.55 * ga));
+  for (let i = 0; i < 10; i++) {
+    const a = T * 0.7 + i * 0.63, r = 200 + 30 * Math.sin(T + i), x = bx + Math.cos(a) * r * 1.5, y = by + Math.sin(a) * r * 0.7, s = (3 + 2 * Math.sin(T * 3 + i)) * on;
+    ctx.strokeStyle = `rgba(255,240,170,${0.8 * on})`; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x - s * 2, y); ctx.lineTo(x + s * 2, y); ctx.moveTo(x, y - s * 2); ctx.lineTo(x, y + s * 2); ctx.stroke();
+  }
+}
+
+// 8) Bars grow, a trend line climbs, a gauge fills
+function drawChart({ t, T, th }) {
+  vgrad([[0, "#08122b"], [1, "#12224f"]]);
+  const x0 = 150, yBase = 500, yTop = 150;
+  ctx.strokeStyle = "rgba(255,255,255,0.1)"; ctx.lineWidth = 1.5;
+  for (let i = 0; i <= 5; i++) { const y = yBase - ((yBase - yTop) * i) / 5; ctx.beginPath(); ctx.moveTo(x0 - 20, y); ctx.lineTo(820, y); ctx.stroke(); }
+  ctx.strokeStyle = "rgba(255,255,255,0.35)"; ctx.beginPath(); ctx.moveTo(x0 - 20, yBase); ctx.lineTo(820, yBase); ctx.stroke();
+  const v = [0.22, 0.3, 0.28, 0.42, 0.5, 0.6, 0.72, 0.9], bw = 56, gap = (650 - 8 * bw) / 7, tops = [];
+  v.forEach((val, i) => {
+    const gr = easeOutBack((t - 0.4 - i * 0.18) / 0.7), h = (yBase - yTop) * val * Math.max(0, gr), x = x0 + i * (bw + gap);
+    tops.push([x + bw / 2, yBase - (yBase - yTop) * val]);
+    if (h <= 1) return;
+    const g = ctx.createLinearGradient(0, yBase - h, 0, yBase); g.addColorStop(0, th.accent); g.addColorStop(1, "#2563eb");
+    ctx.fillStyle = g; rrect(x, yBase - h, bw, h, 8); ctx.fill();
+  });
+  const prog = clamp01((t - 0.8) / (8 * 0.18 + 0.7)) * (tops.length - 1);
+  if (prog > 0) {
+    ctx.save();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 4; ctx.lineJoin = "round"; ctx.lineCap = "round"; ctx.shadowColor = "#7dd3fc"; ctx.shadowBlur = 14 * K;
+    ctx.beginPath(); ctx.moveTo(tops[0][0], tops[0][1] - 24);
+    const seg = Math.floor(prog);
+    for (let i = 1; i <= seg; i++) ctx.lineTo(tops[i][0], tops[i][1] - 24);
+    let hx = tops[seg][0], hy = tops[seg][1] - 24;
+    if (seg < tops.length - 1) { const f = prog - seg; hx += (tops[seg + 1][0] - tops[seg][0]) * f; hy += (tops[seg + 1][1] - tops[seg][1]) * f; ctx.lineTo(hx, hy); }
+    ctx.stroke();
+    ctx.restore();
+    glow(hx, hy, 22, "#ffffff", 0.8);
+  }
+  const gx = 1010, gy2 = 300, pct = 0.78 * easeOutCubic((t - 0.8) / 3);
+  ctx.lineWidth = 24; ctx.lineCap = "round";
+  ctx.strokeStyle = "rgba(255,255,255,0.12)"; ctx.beginPath(); ctx.arc(gx, gy2, 100, 0, TAU); ctx.stroke();
+  ctx.strokeStyle = th.accent; ctx.beginPath(); ctx.arc(gx, gy2, 100, -Math.PI / 2, -Math.PI / 2 + TAU * pct); ctx.stroke();
+  ctx.fillStyle = "#fff"; ctx.font = `bold 52px ${SANS}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(`${Math.round(pct * 100)}%`, gx, gy2 + 2);
+  label("GROWTH", gx, gy2 + 100 + 38, clamp01((t - 0.8) / 0.5));
+  for (let i = 0; i < 8; i++) {
+    const ph = (T * 0.3 + i / 8) % 1;
+    ctx.fillStyle = rgba(th.accent, Math.sin(ph * Math.PI) * 0.6);
+    ctx.beginPath(); ctx.arc(gx - 100 + rnd(i + 40) * 200, gy2 + 150 - ph * 280, 3 + rnd(i) * 3, 0, TAU); ctx.fill();
+  }
+}
+
+// 9) A network of connected points with data pulses
+const NET_NODES = Array.from({ length: 24 }, (_, i) => i === 0 ? [640, 290] : [110 + rnd(i + 1000) * 1060, 110 + rnd(i + 1100) * 390]);
+const NET_EDGES = (() => {
+  const e = [];
+  for (let i = 0; i < NET_NODES.length; i++) for (let j = i + 1; j < NET_NODES.length; j++) {
+    if (Math.hypot(NET_NODES[i][0] - NET_NODES[j][0], NET_NODES[i][1] - NET_NODES[j][1]) < 235) e.push([i, j]);
+  }
+  NET_NODES.map((n, i) => [i, Math.hypot(n[0] - 640, n[1] - 290)]).sort((a, b) => a[1] - b[1]).slice(1, 6).forEach(([i]) => { if (!e.some(([a, b]) => a === 0 && b === i)) e.push([0, i]); });
+  return e;
+})();
+function drawNetwork({ t, T, th }) {
+  vgrad([[0, "#031a1f"], [1, "#062a36"]]);
+  glow(640, 290, 380, "#22d3ee", 0.14);
+  const pos = NET_NODES.map(([x, y], i) => [x + 7 * Math.sin(T * 0.8 + i), y + 7 * Math.cos(T * 0.7 + i * 1.3)]);
+  NET_EDGES.forEach(([a, b], k) => {
+    const al = clamp01((t - 0.3 - k * 0.04) / 0.4);
+    if (al <= 0) return;
+    ctx.strokeStyle = `rgba(103,232,249,${0.28 * al})`; ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.moveTo(pos[a][0], pos[a][1]); ctx.lineTo(pos[b][0], pos[b][1]); ctx.stroke();
+    const ph = (T * 0.55 + rnd(k + 5)) % 1, fwd = k % 2 ? ph : 1 - ph;
+    glow(pos[a][0] + (pos[b][0] - pos[a][0]) * fwd, pos[a][1] + (pos[b][1] - pos[a][1]) * fwd, 12, th.accent, 0.85 * al);
+  });
+  pos.forEach(([x, y], i) => {
+    const s = easeOutBack((t - 0.2 - i * 0.05) / 0.4);
+    if (s <= 0) return;
+    const r = (i === 0 ? 20 : 7 + 2 * Math.sin(T * 2 + i)) * s;
+    glow(x, y, r * 3.2, "#22d3ee", 0.3 * s);
+    ctx.fillStyle = i === 0 ? th.accent : "#e6fcff"; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+  });
+  for (let i = 0; i < 3; i++) {
+    const ph = (T * 0.45 + i / 3) % 1;
+    ctx.strokeStyle = rgba("#22d3ee", (1 - ph) * 0.4); ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(pos[0][0], pos[0][1], 24 + ph * 150, 0, TAU); ctx.stroke();
+  }
+}
+
+// 10) Fallback: calm abstract motion
+function drawAbstract({ T, th }) {
+  for (let i = 0; i < 4; i++) {
+    const ph = (T * 0.25 + i / 4) % 1;
+    ctx.strokeStyle = rgba(th.fg, (1 - ph) * 0.25); ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(LW / 2, 280, 40 + ph * 330, 0, TAU); ctx.stroke();
+  }
+  for (let i = 0; i < 6; i++) {
+    const a = T * (0.35 + i * 0.07) + i * 1.1, r = 120 + i * 38;
+    const x = LW / 2 + Math.cos(a) * r * 1.5, y = 280 + Math.sin(a) * r * 0.55;
+    glow(x, y, 34, i % 2 ? th.accent : th.fg, 0.35);
+    ctx.fillStyle = rgba(i % 2 ? th.accent : th.fg, 0.85); ctx.beginPath(); ctx.arc(x, y, 9, 0, TAU); ctx.fill();
+  }
+}
+
+const DRAWERS = { prism: drawPrism, scatter: drawScatter, sky: drawSky, space: drawSpace, water: drawWater, plant: drawPlant, idea: drawIdea, chart: drawChart, network: drawNetwork, abstract: drawAbstract };
+
+function speechWindow(seg) {
+  const s = seg.scene;
+  const narrLen = (s.title ? s.title.length + 2 : 0) + s.text.length || 1;
+  const titleFrac = s.title ? (s.title.length + 1) / narrLen : 0;
+  return [seg.lead + seg.dur * titleFrac, seg.lead + seg.dur * 0.98];
+}
+
+function drawAnimatedScene(seg, T, th) {
+  const s = seg.scene;
+  const t = T - seg.start, len = seg.end - seg.start;
+  const alpha = easeOutCubic(t / 0.45) * (1 - easeInOut((t - (len - 0.35)) / 0.35));
+  if (alpha <= 0.002) return;
+  const u = clamp01((t - seg.lead) / seg.dur);
+  const [ws, we] = speechWindow(seg);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  const z = 1 + 0.035 * (t / len);
+  ctx.translate(LW / 2, LH * 0.42); ctx.scale(z, z); ctx.translate(-LW / 2, -LH * 0.42);
+  const fn = DRAWERS[motifOf(s)] || drawAbstract;
+  ctx.save();
+  fn({ t, T, u, th });
+  ctx.restore();
+  ctx.restore();
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  // headline
+  if (s.title) {
+    let sz = 46;
+    ctx.font = `bold ${sz}px ${SANS}`;
+    while (ctx.measureText(s.title).width > 1000 && sz > 28) { sz -= 2; ctx.font = `bold ${sz}px ${SANS}`; }
+    const p = easeOutCubic((t - 0.1) / 0.6);
+    const tw = ctx.measureText(s.title).width;
+    ctx.save();
+    ctx.globalAlpha *= p;
+    ctx.fillStyle = "rgba(2,6,23,0.5)"; rrect(LW / 2 - tw / 2 - 26, 70 - (1 - p) * 20, tw + 52, 62, 31); ctx.fill();
+    ctx.fillStyle = th.accent; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(s.title, LW / 2, 102 - (1 - p) * 20);
+    ctx.restore();
+  }
+  // caption panel with word-by-word highlight
+  if (s.text) {
+    let L, font;
+    for (const sz of [36, 32, 28, 25]) {
+      font = `${sz}px ${SANS}`;
+      L = layoutWords(s.text, font, 1020, Math.round(sz * 1.35), "center");
+      if (L.lines.length <= 3) break;
+    }
+    const panelH = L.height + 34, rise = (1 - easeOutCubic((t - 0.3) / 0.5)) * 40, py = LH - 24 - panelH + rise;
+    ctx.fillStyle = "rgba(2,6,23,0.6)"; rrect(100, py, 1080, panelH, 22); ctx.fill();
+    ctx.fillStyle = th.accent; rrect(100, py + 16, 5, panelH - 32, 3); ctx.fill();
+    ctx.shadowColor = "rgba(0,0,0,0.4)"; ctx.shadowBlur = 6 * K;
+    drawWords(L, 130, py + 17, font, t, ws, we, th);
+  }
+  ctx.restore();
+}
+
 function drawHud(T, idx, tl, th) {
   ctx.save();
   ctx.textBaseline = "middle"; ctx.textAlign = "left";
@@ -678,7 +1274,7 @@ function drawHud(T, idx, tl, th) {
   if ("letterSpacing" in ctx) ctx.letterSpacing = "0px";
 
   // equalizer that follows the voice
-  const amp = ampAt(tl, T), n = 24, bw = 8, gp = 6, x0 = LW / 2 - (n * (bw + gp) - gp) / 2, cy = LH - 46;
+  const amp = ampAt(tl, T), n = 14, bw = 8, gp = 6, x0 = LW - 48 - (n * (bw + gp) - gp), cy = 44;
   ctx.fillStyle = rgba(th.accent, 0.85);
   for (let i = 0; i < n; i++) {
     const h = 6 + amp * 44 * (0.35 + 0.65 * Math.abs(Math.sin(T * 8 + i * 0.9)));
@@ -700,7 +1296,8 @@ function drawAt(T, tl) {
   let idx = tl.segs.findIndex((sg) => T < sg.end);
   if (idx < 0) idx = tl.segs.length - 1;
   const seg = tl.segs[idx];
-  drawSceneContent(seg, T, th);
+  if (seg.scene.visual === "animation") drawAnimatedScene(seg, T, th);
+  else drawSceneContent(seg, T, th);
 
   // accent wipe between scenes
   const t = T - seg.start;
