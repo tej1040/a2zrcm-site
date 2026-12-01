@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Script to Video</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
   <main>
@@ -42,6 +42,12 @@
             <option value="dark">Dark</option>
           </select>
         </label>
+        <label>Quality
+          <select id="quality">
+            <option value="720">HD 720p (recommended)</option>
+            <option value="1080">Full HD 1080p (slower)</option>
+          </select>
+        </label>
         <button id="generate">Generate voice-over</button>
       </div>
       <progress id="bar" value="0" max="1" hidden></progress>
@@ -51,12 +57,35 @@
     <section id="previewSection" hidden>
       <h2>3. Preview</h2>
       <canvas id="stage" width="1280" height="720"></canvas>
+      <div class="scrubrow">
+        <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Seek">
+        <span id="time" class="hint">0:00 / 0:00</span>
+      </div>
       <div class="row">
         <button id="play">Play</button>
         <button id="stop" class="ghost">Stop</button>
       </div>
+      <audio id="voiceEl" preload="auto" playsinline></audio>
+    </section>
+
+    <section id="exportSection" hidden>
+      <h2>4. Export</h2>
+      <p class="hint">The video is recorded in real time, so keep this tab open and on screen until it finishes.</p>
+      <div class="row">
+        <button id="export">Export video</button>
+        <button id="wav" class="ghost">Download voice-over (WAV)</button>
+      </div>
+      <progress id="exportBar" value="0" max="1" hidden></progress>
+      <p id="exportStatus" class="hint"></p>
+      <div id="result" hidden>
+        <video id="resultVideo" controls playsinline></video>
+        <div class="row">
+          <a id="download" class="btn">Download video</a>
+          <button id="share" class="ghost" hidden>Save / Share</button>
+        </div>
+      </div>
     </section>
   </main>
-  <script type="module" src="app.js?v=2"></script>
+  <script type="module" src="app.js?v=3"></script>
 </body>
 </html>
