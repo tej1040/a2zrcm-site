@@ -23,7 +23,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .scene .meta input { flex: 2 1 200px; }
 .scene .meta select { flex: 1 1 150px; }
 .scene textarea { min-height: 70px; }
-.scene .dur { color: #94a3b8; font-size: .8rem; margin-top: 4px; }
+.scene .dur { color: #94a3b8; font-size: .8rem; margin-top: 4px; white-space: pre-line; }
 progress { width: 100%; margin-top: 12px; }
 canvas, video { width: 100%; display: block; border-radius: 10px; background: #000; }
 .scrubrow { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
