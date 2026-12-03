@@ -2,6 +2,8 @@
 // Script -> scenes, in-browser voice-over (Web Worker), animated canvas preview,
 // voice played through an <audio> element, and video export (canvas + voice) to MP4/WebM.
 
+import { createStage } from "./stage.js?v=5";
+
 const $ = (id) => document.getElementById(id);
 
 const SAMPLE = `# Why the sky is blue
@@ -30,6 +32,7 @@ const MOTIF_NAMES = {
   idea: "Ideas & learning",
   chart: "Data & business",
   network: "Tech & networks",
+  story: "Story: characters, places & props",
   abstract: "Abstract",
 };
 const STATE_KEY = "s2v:state:v4";
@@ -163,6 +166,7 @@ async function restore() {
 function parseScript(raw) {
   const blocks = raw.trim().split(/\n\s*\n/).filter(Boolean);
   const out = [];
+  let pendingTitle = ""; // a heading on its own line belongs to the paragraph that follows it
   for (const block of blocks) {
     let title = "", visual = "animation", motif = "";
     const body = [];
@@ -170,7 +174,11 @@ function parseScript(raw) {
       const t = line.trim();
       const tag = t.match(/^\[visual:\s*(\w+)\s*\]$/i);
       const atag = t.match(/^\[animation:\s*(\w+)\s*\]$/i);
-      if (tag) visual = tag[1].toLowerCase();
+      // "Scene 3 — Princes Fail", "Scene 3: Princes Fail", "Scene 3 - ...", "Scene 3. ..." -> title
+      const sceneLine = t.match(/^(?:scene|chapter|part)\s*\d+\s*[—–:.\-]+\s*(.*)$/i);
+      if (sceneLine) title = sceneLine[1].trim();
+      else if (/^(?:scene|chapter|part)\s*\d+\s*$/i.test(t)) { /* bare "Scene 3" line: ignore */ }
+      else if (tag) visual = tag[1].toLowerCase();
       else if (atag) { visual = "animation"; if (MOTIF_NAMES[atag[1].toLowerCase()] !== undefined) motif = atag[1].toLowerCase(); }
       else if (t.startsWith("#")) title = t.replace(/^#+\s*/, "");
       else if (t) body.push(t);
@@ -178,6 +186,9 @@ function parseScript(raw) {
     if (!VISUALS.includes(visual)) visual = "animation";
     const text = body.join(" ");
     if (!text && !title) continue;
+    if (!text && title) { pendingTitle = title; continue; }
+    if (!title && pendingTitle) title = pendingTitle;
+    pendingTitle = "";
     // Long paragraphs: split into ~2-sentence scenes
     const sentences = text.match(/[^.!?]+[.!?]+|\S[^.!?]*$/g) || [text];
     if (sentences.length > 3) {
@@ -218,6 +229,12 @@ function renderSceneList() {
     const refresh = () => {
       const m = s.visual === "animation" ? ` · Animation: ${MOTIF_NAMES[motifOf(s)] || motifOf(s)}` : "";
       dur.textContent = (isFresh(s) ? `Voice length: ${s.duration.toFixed(1)}s` : "Voice not generated yet") + m;
+      try {
+        if (s.visual === "animation" && motifOf(s) === "story") {
+          const c = stage.summary(s);
+          if (c.length) dur.textContent += "\nUnderstood cast: " + c.join("; ");
+        }
+      } catch (e) {}
     };
     input.oninput = (e) => { s.title = e.target.value; refresh(); saveSoon(); };
     sel.onchange = (e) => { s.visual = e.target.value; mot.style.display = s.visual === "animation" ? "" : "none"; refresh(); saveSoon(); redraw(); };
@@ -713,6 +730,11 @@ function detectMotif(s) {
     const n = (text.match(re) || []).length;
     if (n > score) { score = n; best = name; }
   }
+  // Scenes with people, a place or props are staged as a story unless the words clearly describe a science/tech topic.
+  let d = { cast: 0, props: 0, setting: "landscape" };
+  try { d = stage.describe(s); } catch (e) { console.error(e); }
+  if (d.cast > 0 && score <= 2) return "story";
+  if ((d.props > 0 || d.setting !== "landscape") && score <= 1) return "story";
   return best;
 }
 function motifOf(s) {
@@ -1205,7 +1227,11 @@ function drawAbstract({ T, th }) {
   }
 }
 
-const DRAWERS = { prism: drawPrism, scatter: drawScatter, sky: drawSky, space: drawSpace, water: drawWater, plant: drawPlant, idea: drawIdea, chart: drawChart, network: drawNetwork, abstract: drawAbstract };
+const stage = createStage({
+  ctx, LW, LH, TAU, SANS, rgba, rrect, glow, clamp01, easeOutCubic, easeOutBack, easeInOut, rnd, sunAt, cloudAt,
+  getK: () => K,
+});
+const DRAWERS = { story: (c) => stage.draw(c), prism: drawPrism, scatter: drawScatter, sky: drawSky, space: drawSpace, water: drawWater, plant: drawPlant, idea: drawIdea, chart: drawChart, network: drawNetwork, abstract: drawAbstract };
 
 function speechWindow(seg) {
   const s = seg.scene;
@@ -1228,7 +1254,8 @@ function drawAnimatedScene(seg, T, th) {
   ctx.translate(LW / 2, LH * 0.42); ctx.scale(z, z); ctx.translate(-LW / 2, -LH * 0.42);
   const fn = DRAWERS[motifOf(s)] || drawAbstract;
   ctx.save();
-  fn({ t, T, u, th });
+  try { fn({ t, T, u, th, s, dur: seg.dur }); }
+  catch (e) { if (!drawAnimatedScene.warned) { drawAnimatedScene.warned = true; console.error("animation failed", e); } ctx.restore(); ctx.save(); drawAbstract({ T, th }); }
   ctx.restore();
   ctx.restore();
 
