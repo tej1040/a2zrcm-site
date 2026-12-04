@@ -263,6 +263,10 @@ input.invalid{border-color:var(--bad);background:#fff8f8}
 .attnote{font-size:.82em;color:var(--mut)}
 .dtr small{text-align:center;line-height:1.2}.dtr small em{display:block;font-style:normal;font-size:.82em;color:#7b8fa0;font-weight:600}.dtr small em.we{color:#b5504d}
 .atk .k.b{--c:#2f6fa8;--t:#eaf2fa;--b:#c4d9ee}.atk .k.g{--c:#2f8a63;--t:#eaf6f0;--b:#c3e3d3}.atk .k.y{--c:#c0861c;--t:#fbf3e3;--b:#ecd9ae}.atk .k.r{--c:#b5504d;--t:#fbecec;--b:#eccaca}.atk .k.p{--c:#6a5a94;--t:#f0edf6;--b:#d6cfe4}.atk .k.t{--c:#14707f;--t:#e5f2f4;--b:#bcdde2}.atk .k.n{--c:#35505e;--t:#ebf0f3;--b:#c9d5dc}
+.cd .cb{display:inline-block;font-size:.78em;font-weight:700;padding:.1em .45em;border-radius:1em;background:rgba(0,0,0,.14);color:inherit;letter-spacing:.03em;margin-left:.35em}
+.mbar{position:relative}.mbar .mf{position:absolute;left:0;top:0;height:.7em;border-radius:9px;display:block}
+.mbar .mf.g{background:linear-gradient(90deg,#2f8a63,#7cc4a3)}.mbar .mf.y{background:linear-gradient(90deg,#c0861c,#e7c06a)}.mbar .mf.r{background:linear-gradient(90deg,#b5504d,#e09a98)}
+.cd{display:inline-block;white-space:nowrap}.cd .cb{margin-left:.45em;vertical-align:baseline}
 </style>
 </head>
 <body>
@@ -591,13 +595,13 @@ function attHtml(){const dt=cur,ymk=ym(dt),dm=Object.assign({},days);dm[dt]={jso
   const tm=D.map((d,i)=>{const h=sm(rows,r=>r.t[i].h),a=sm(rows,r=>r.t[i].lc),w=sm(rows,r=>r.t[i].wc);return{d,h,a,w,att:h?(h-a)/h*100:100}}).filter(x=>x.h>0).sort((x,y)=>y.att-x.att||x.a-y.a);
   const used=new Set(),mcode={};
   const cls=c=>c==="PL"?"pl":(c==="UL"||c==="NCNS")?"ul":"ot";
-  const chips=x=>x.L.map(n=>{const o=lcode(n);used.add(o.c);return `<span class="cd ${cls(o.c)}">${esc(o.n)}<b>${o.c}</b></span>`}).join("")+(x.lc>x.L.length?`<span class="cd ot">${x.lc-x.L.length} (no names)</span>`:"")||"–";
+  const chips=x=>x.L.map(n=>{const o=lcode(n);used.add(o.c);return `<span class="cd ${cls(o.c)}">${esc(o.n)}<span class="cb">${o.c}</span></span>`}).join("")+(x.lc>x.L.length?`<span class="cd ot">${x.lc-x.L.length} (no names)</span>`:"")||"–";
   const trs=T.map((x,i)=>{const a=x.h?(x.h-x.lc)/x.h*100:100,z=100-a;return `<tr><td>${D[i]}</td><td>${x.h}</td><td>${x.lc}</td><td>${Math.max(0,x.h-x.lc)}</td><td>${x.wc||"–"}</td><td class="c${cl(a)}">${pf(a)}</td><td class="${z>0?"cr":"cg"}">${pf(z)}</td><td class="nm">${chips(x)}</td><td class="nm">${x.w.map(n=>`<span class="cd wf">${esc(n)}</span>`).join("")||(WA&&x.wc?"All (company WFH)":"–")}</td></tr>`}).join("");
   const tot=`<tr class="tt"><td>TOTAL</td><td>${H}</td><td>${A}</td><td>${H-A}</td><td>${WF}</td><td>${pf(att)}</td><td>${pf(sh)}</td><td class="nm">Planned ${PL} · Unplanned ${UN}</td><td class="nm">${WF} WFH</td></tr>`;
   rows.forEach(r=>r.t.forEach(x=>x.L.forEach(n=>{const c=lcode(n).c;mcode[c]=(mcode[c]||0)+1})));
   const mcs=Object.keys(mcode).sort((a,b)=>mcode[b]-mcode[a]);
   const lg=[...Object.keys(LFULL).filter(c=>used.has(c)).map(c=>`<span><b>${c}</b> = ${LFULL[c]}</span>`),...(WF?[`<span><b>WFH</b> = Work from home</span>`]:[])].join("");
-  const rk=tm.map((x,i)=>{const sh2=100-x.att;return `<tr><td>${i+1}</td><td class="l">${x.d}</td><td>${x.a}</td><td>${x.w}</td><td style="text-align:left"><span class="mbar"><i class="${cl(x.att)}" style="width:${x.att}%"></i></span>${pf(x.att)}</td><td>${pf(sh2)}</td></tr>`}).join("");
+  const rk=tm.map((x,i)=>{const sh2=100-x.att;return `<tr><td>${i+1}</td><td class="l">${x.d}</td><td>${x.a}</td><td>${x.w}</td><td style="text-align:left"><span class="mbar"><span class="mf ${cl(x.att)}" style="width:${x.att}%"></span></span>${pf(x.att)}</td><td>${pf(sh2)}</td></tr>`}).join("");
   const lr=mcs.map(c=>`<tr><td><span class="cd ${cls(c)}" style="padding-right:.55em">${c}</span></td><td class="l">${LFULL[c]}</td><td>${mcode[c]}</td></tr>`).join("")||`<tr><td colspan="3">No leaves this month</td></tr>`;
   const mx=Math.max(1,...rows.map(r=>{const h=sm(r.t,x=>x.h),a=sm(r.t,x=>x.lc);return h?a/h*100:0}));
   const dtr=rows.map(r=>{const h=sm(r.t,x=>x.h),a=sm(r.t,x=>x.lc),v=h?a/h*100:0;return `<div><b>${v.toFixed(1)}%</b><i class="${v>0?"":"z"}" style="height:${Math.max(2,v/mx*78)}%"></i><small>${+r.k.slice(8)}<em class="${[0,6].includes(new Date(r.k+"T12:00:00").getDay())?"we":""}">${["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][new Date(r.k+"T12:00:00").getDay()]}</em></small></div>`}).join("");
