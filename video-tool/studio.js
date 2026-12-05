@@ -22,8 +22,8 @@ const CAMS = ["push-in", "pull-out", "pan-left", "pan-right", "tilt-up", "tilt-d
 const DENSITY = { few: ["Fewer pictures (1 per ~9 s)", 9], normal: ["Normal (1 per ~6 s)", 6], more: ["More pictures (1 per ~4 s)", 4] };
 
 const DEFAULT_CFG = {
-  textMode: "demo", imageMode: "demo",
-  workerUrl: "", token: "",
+  textMode: "worker", imageMode: "worker",
+  workerUrl: "https://story-ai.tejeshbammidi-tb.workers.dev", token: "",
   tBase: "https://generativelanguage.googleapis.com/v1beta/openai", tKey: "", tModel: "gemini-2.5-flash",
   iBase: "https://api.openai.com/v1", iKey: "", iModel: "gpt-image-1", iSize: "1536x1024",
   style: "cinematic", styleExtra: "", density: "normal", fx3d: true, fxAmbient: true,
@@ -499,6 +499,8 @@ export function renderShots() {
 export function initStudio(d) {
   deps = d;
   try { Object.assign(cfg, JSON.parse(localStorage.getItem(CFG_KEY) || "{}")); } catch (e) { /* ignore */ }
+  if (!cfg.workerUrl) cfg.workerUrl = DEFAULT_CFG.workerUrl;           // address is built in; the password is typed once and remembered by the browser
+  if (!cfg.migrated7) { cfg.migrated7 = true; if (cfg.textMode === "demo") cfg.textMode = "worker"; if (cfg.imageMode === "demo") cfg.imageMode = "worker"; saveCfg(); }
   try { const b = JSON.parse(localStorage.getItem(BIBLE_KEY) || "null"); if (b) bible = { characters: b.characters || [], locations: b.locations || [] }; } catch (e) { /* ignore */ }
   const fill = (id, entries, key) => { const sel = $(id); sel.innerHTML = Object.entries(entries).map(([k, v]) => `<option value="${k}">${Array.isArray(v) ? v[0] : v}</option>`).join(""); sel.value = cfg[key]; sel.onchange = () => { cfg[key] = sel.value; saveCfg(); renderFields(); }; };
   fill("aiTextMode", MODES, "textMode"); fill("aiImageMode", MODES, "imageMode");
