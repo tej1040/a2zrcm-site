@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Script to Video</title>
-  <link rel="stylesheet" href="style.css?v=6">
+  <link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
   <main>
@@ -72,6 +72,10 @@
         <label>Pictures per scene <select id="aiDensity"></select></label>
       </div>
       <div class="row">
+        <label class="chk"><input type="checkbox" id="fx3d"> 3D camera depth (free, runs in your browser)</label>
+        <label class="chk"><input type="checkbox" id="fxAmbient"> Living effects (mist, fireflies, petals, rain…)</label>
+      </div>
+      <div class="row">
         <button id="aiPlan">1. Plan story with AI</button>
         <button id="aiGen">2. Paint all pictures</button>
         <button id="aiStop" class="ghost" hidden>Stop</button>
@@ -114,6 +118,6 @@
       </div>
     </section>
   </main>
-  <script type="module" src="app.js?v=6"></script>
+  <script type="module" src="app.js?v=7"></script>
 </body>
 </html>
