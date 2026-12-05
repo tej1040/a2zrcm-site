@@ -1,0 +1,456 @@
+// AI Studio: story bible (characters, places), shot planning, picture generation.
+// Works with: a free Cloudflare Worker (recommended), any OpenAI-compatible API, Pollinations (keyless, slow) or an offline demo mode.
+
+const CFG_KEY = "s2v:ai:v1";
+const BIBLE_KEY = "s2v:bible:v1";
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const hash = (s) => { let h = 7; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h; };
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+export const STYLES = {
+  cinematic: ["Cinematic live-action", "cinematic photorealistic film still, dramatic lighting, shallow depth of field, rich colour grading, 35mm lens, highly detailed"],
+  pixar: ["3D animated movie", "3D animated feature film style, soft global illumination, expressive characters, vibrant colours, highly detailed, polished render"],
+  storybook: ["Storybook illustration", "hand-painted storybook illustration, warm gouache textures, gentle colours, whimsical, detailed backgrounds"],
+  anime: ["Anime film", "high-quality anime film still, detailed background art, soft cel shading, cinematic lighting, painterly sky"],
+  epic: ["Epic painting", "epic digital oil painting, concept art, volumetric light, intricate detail, museum quality, rich colours"],
+  watercolor: ["Watercolour", "delicate watercolor painting, flowing washes, soft edges, paper texture, luminous colours"],
+  miniature: ["Indian miniature art", "traditional Indian miniature painting style, fine line work, flat rich colours, gold leaf details, ornate borders omitted"],
+};
+const CAMS = ["push-in", "pull-out", "pan-left", "pan-right", "tilt-up", "tilt-down", "still"];
+const DENSITY = { few: ["Fewer pictures (1 per ~9 s)", 9], normal: ["Normal (1 per ~6 s)", 6], more: ["More pictures (1 per ~4 s)", 4] };
+
+const DEFAULT_CFG = {
+  textMode: "demo", imageMode: "demo",
+  workerUrl: "", token: "",
+  tBase: "https://generativelanguage.googleapis.com/v1beta/openai", tKey: "", tModel: "gemini-2.5-flash",
+  iBase: "https://api.openai.com/v1", iKey: "", iModel: "gpt-image-1", iSize: "1536x1024",
+  style: "cinematic", styleExtra: "", density: "normal",
+};
+let cfg = { ...DEFAULT_CFG };
+let bible = { characters: [], locations: [] };
+let deps = null;
+let busy = false, stopFlag = false;
+
+/* ------------------------------------------------------------------ text helpers */
+export function sentencesOf(text) {
+  return ((text || "").match(/[^.!?]+(?:[.!?]+["'”’)]*|$)/g) || []).map((s) => s.trim()).filter(Boolean);
+}
+// fractions (0..1 of the spoken text) at which each shot starts / ends
+const winCache = new WeakMap();
+export function shotWindows(scene) {
+  const shots = scene.shots || [];
+  const key = scene.text + "\u0000" + shots.map((s) => s.from).join(",");
+  const c = winCache.get(scene);
+  if (c && c.key === key) return c.v;
+  const text = scene.text || "", sents = sentencesOf(text), L = Math.max(1, text.length);
+  const offs = []; let pos = 0;
+  for (const s of sents) { const i = text.indexOf(s, pos); offs.push(i < 0 ? pos : i); pos = (i < 0 ? pos : i) + s.length; }
+  const v = shots.map((sh, i) => {
+    const a = clamp((sh.from || 1) - 1, 0, Math.max(0, sents.length - 1));
+    const nextFrom = i + 1 < shots.length ? clamp((shots[i + 1].from || a + 2) - 1, a + 1, sents.length) : sents.length;
+    const f0 = i === 0 ? 0 : (offs[a] ?? 0) / L;
+    const f1 = i + 1 < shots.length ? (offs[nextFrom] ?? L) / L : 1;
+    return { f0, f1: Math.max(f1, f0 + 0.02), line: sents.slice(a, nextFrom).join(" ") };
+  });
+  winCache.set(scene, { key, v });
+  return v;
+}
+export function shotsReady(scene) {
+  return scene.visual === "animation" && !!(scene.shots && scene.shots.length) && scene.shots.every((s) => s.img);
+}
+export const serializeShots = (scene) => (scene.shots || []).map(({ from, chars, loc, shot, action, mood, cam, prompt, custom, seed, key, dirty }) => ({ from, chars, loc, shot, action, mood, cam, prompt, custom: !!custom, seed, key: key || null, dirty: !!dirty }));
+export function reviveShots(raw) {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter((s) => s && typeof s.prompt === "string").map((s) => ({
+    from: Number(s.from) || 1, chars: Array.isArray(s.chars) ? s.chars.map(String) : [], loc: String(s.loc || ""), shot: String(s.shot || ""), action: String(s.action || ""),
+    mood: String(s.mood || ""), cam: CAMS.includes(s.cam) ? s.cam : "push-in", prompt: s.prompt, custom: !!s.custom, seed: Number(s.seed) || 1, key: s.key || null, dirty: !!s.dirty,
+  }));
+}
+async function toBitmap(blob) {
+  if (typeof createImageBitmap === "function") { try { return await createImageBitmap(blob); } catch (e) { /* fall through */ } }
+  return await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = URL.createObjectURL(blob); });
+}
+async function setShotImage(shot, blob, key) {
+  const bmp = await toBitmap(blob);
+  if (shot.url) URL.revokeObjectURL(shot.url);
+  shot.img = bmp; shot.blob = blob; shot.url = URL.createObjectURL(blob); shot.key = key; shot.dirty = false; shot.err = "";
+  deps.idbPut(key, blob);
+}
+export async function attachImages(scenes) {
+  for (const s of scenes) for (const sh of s.shots || []) {
+    if (sh.img || !sh.key) continue;
+    try { const b = await deps.idbGet(sh.key); if (b) { const bmp = await toBitmap(b); sh.img = bmp; sh.blob = b; sh.url = URL.createObjectURL(b); } } catch (e) { /* ignore */ }
+  }
+  renderShots();
+}
+export function pictureNote(scene) {
+  if (!scene.shots || !scene.shots.length) return "";
+  const n = scene.shots.filter((s) => s.img).length;
+  return `AI pictures: ${n}/${scene.shots.length} ready`;
+}
+
+/* ------------------------------------------------------------------ network */
+async function http(url, init, label, tries = 4) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(url, init);
+      if (r.ok) return r;
+      const body = await r.text().catch(() => "");
+      if ([402, 429, 500, 502, 503, 504, 524].includes(r.status) && i < tries - 1) {
+        const ra = Number(r.headers.get("retry-after")) || 8 * (i + 1);
+        await sleep(Math.min(ra, 60) * 1000); continue;
+      }
+      const err = new Error(`${label}: HTTP ${r.status} ${body.slice(0, 200)}`); err.status = r.status; err.body = body; throw err;
+    } catch (e) {
+      last = e;
+      if (e instanceof TypeError && i < tries - 1) { await sleep(2000 * (i + 1)); continue; }
+      if (e instanceof TypeError) throw new Error(`${label}: could not reach the server (wrong address, blocked by the browser, or offline).`);
+      throw e;
+    }
+  }
+  throw last;
+}
+const wUrl = () => cfg.workerUrl.replace(/\/+$/, "");
+const wHead = () => ({ "content-type": "application/json", ...(cfg.token ? { authorization: "Bearer " + cfg.token } : {}) });
+
+async function chat(messages, { maxTokens = 3500, temperature = 0.5 } = {}) {
+  const m = cfg.textMode;
+  if (m === "demo") throw new Error("demo mode has no text AI");
+  if (m === "worker") {
+    if (!cfg.workerUrl) throw new Error("Paste your Worker address first.");
+    const r = await http(wUrl() + "/chat", { method: "POST", headers: wHead(), body: JSON.stringify({ messages, max_tokens: maxTokens, temperature }) }, "Story brain");
+    const j = await r.json(); if (!j.text) throw new Error("Story brain returned nothing."); return j.text;
+  }
+  if (m === "pollinations") {
+    const r = await http("https://text.pollinations.ai/openai", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "openai", messages, temperature }) }, "Story brain");
+    const j = await r.json(); return j.choices?.[0]?.message?.content || "";
+  }
+  const base = cfg.tBase.replace(/\/+$/, "");
+  const headers = { "content-type": "application/json", authorization: "Bearer " + cfg.tKey };
+  const body = { model: cfg.tModel, messages, temperature, max_tokens: maxTokens };
+  try {
+    const r = await http(base + "/chat/completions", { method: "POST", headers, body: JSON.stringify(body) }, "Story brain");
+    const j = await r.json(); return j.choices?.[0]?.message?.content || "";
+  } catch (e) {
+    if (e.status === 400 && /max_completion_tokens|temperature/.test(e.body || "")) {
+      delete body.max_tokens; delete body.temperature; body.max_completion_tokens = maxTokens;
+      const r = await http(base + "/chat/completions", { method: "POST", headers, body: JSON.stringify(body) }, "Story brain");
+      const j = await r.json(); return j.choices?.[0]?.message?.content || "";
+    }
+    throw e;
+  }
+}
+function parseJSON(txt) {
+  if (!txt) throw new Error("empty answer");
+  let s = String(txt).replace(/```(?:json)?/gi, "");
+  const a = s.indexOf("{"), b = s.lastIndexOf("}");
+  if (a < 0 || b < a) throw new Error("no JSON in answer");
+  s = s.slice(a, b + 1);
+  try { return JSON.parse(s); } catch (e) { return JSON.parse(s.replace(/,\s*([}\]])/g, "$1")); }
+}
+async function chatJSON(messages, opts) {
+  let last;
+  for (let i = 0; i < 2; i++) {
+    try { return parseJSON(await chat(messages, opts)); } catch (e) { last = e; if (/reach|HTTP 4(01|03)|Paste/.test(e.message)) throw e; }
+  }
+  throw last;
+}
+
+let lastPoll = 0;
+async function makeImage(prompt, seed) {
+  const m = cfg.imageMode;
+  if (m === "demo") return await demoImage(prompt, seed);
+  if (m === "worker") {
+    if (!cfg.workerUrl) throw new Error("Paste your Worker address first.");
+    const r = await http(wUrl() + "/image", { method: "POST", headers: wHead(), body: JSON.stringify({ prompt, seed, width: 1344, height: 768 }) }, "Picture maker");
+    return await r.blob();
+  }
+  if (m === "pollinations") {
+    const wait = lastPoll + 47000 - Date.now(); if (wait > 0) await sleep(wait);
+    lastPoll = Date.now();
+    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt.slice(0, 1400))}?width=1280&height=720&seed=${seed}&nologo=true`;
+    const r = await http(url, {}, "Picture maker", 3);
+    const b = await r.blob(); if (!/^image\//.test(b.type)) throw new Error("Picture maker did not return a picture."); return b;
+  }
+  const base = cfg.iBase.replace(/\/+$/, "");
+  const body = { model: cfg.iModel, prompt, size: cfg.iSize, n: 1 };
+  if (/dall-e/i.test(cfg.iModel)) body.response_format = "b64_json";
+  const r = await http(base + "/images/generations", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + cfg.iKey }, body: JSON.stringify(body) }, "Picture maker");
+  const j = await r.json(); const d = j.data?.[0];
+  if (d?.b64_json) { const bin = atob(d.b64_json), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i); return new Blob([u8], { type: "image/png" }); }
+  if (d?.url) { const rr = await http(d.url, {}, "Picture download", 2); return await rr.blob(); }
+  throw new Error("Picture maker returned no picture.");
+}
+async function describePhoto(dataUrl) {
+  const q = "Describe this person for an illustrator so they can be redrawn consistently: apparent age, skin tone, face shape, hair (colour, length, style), eyes, facial hair, build, clothing with colours and fabrics, jewellery and accessories. One compact paragraph, no names.";
+  if (cfg.textMode === "worker") {
+    const r = await http(wUrl() + "/vision", { method: "POST", headers: wHead(), body: JSON.stringify({ image: dataUrl, prompt: q }) }, "Photo reader");
+    return (await r.json()).text || "";
+  }
+  if (cfg.textMode === "demo") throw new Error("Connect a text AI that can read pictures first (Worker or an OpenAI-compatible service).");
+  const base = cfg.textMode === "pollinations" ? "https://text.pollinations.ai/openai" : cfg.tBase.replace(/\/+$/, "") + "/chat/completions";
+  const r = await http(base, { method: "POST", headers: { "content-type": "application/json", ...(cfg.textMode === "openai" ? { authorization: "Bearer " + cfg.tKey } : {}) }, body: JSON.stringify({ model: cfg.textMode === "openai" ? cfg.tModel : "openai", messages: [{ role: "user", content: [{ type: "text", text: q }, { type: "image_url", image_url: { url: dataUrl } }] }] }) }, "Photo reader");
+  return (await r.json()).choices?.[0]?.message?.content || "";
+}
+
+// Offline placeholder pictures, so the whole pipeline can be tried without any account.
+async function demoImage(prompt, seed) {
+  const c = document.createElement("canvas"); c.width = 1280; c.height = 720; const g = c.getContext("2d");
+  const h = (seed * 47) % 360, night = /moon|night|dark/i.test(prompt);
+  const sky = g.createLinearGradient(0, 0, 0, 720); sky.addColorStop(0, night ? "#0b1030" : `hsl(${h},70%,62%)`); sky.addColorStop(1, night ? "#2a3470" : `hsl(${(h + 40) % 360},80%,82%)`);
+  g.fillStyle = sky; g.fillRect(0, 0, 1280, 720);
+  g.fillStyle = night ? "#f4f1e0" : "#fff3b0"; g.beginPath(); g.arc(200 + (seed * 131) % 800, 150, 54, 0, 7); g.fill();
+  for (let k = 0; k < 3; k++) { g.fillStyle = `hsl(${(h + 120) % 360},35%,${night ? 14 + k * 5 : 30 + k * 10}%)`; g.beginPath(); g.moveTo(0, 720); for (let x = 0; x <= 1280; x += 80) g.lineTo(x, 470 + k * 70 + Math.sin(x * 0.01 + seed + k) * 50); g.lineTo(1280, 720); g.fill(); }
+  g.fillStyle = "rgba(0,0,0,0.5)"; g.fillRect(0, 0, 1280, 56); g.fillStyle = "#fff"; g.font = "bold 24px sans-serif"; g.fillText("DEMO PICTURE (connect a picture AI for real art)", 24, 36);
+  return await new Promise((res) => c.toBlob(res, "image/jpeg", 0.9));
+}
+
+/* ------------------------------------------------------------------ planning */
+const styleText = () => (STYLES[cfg.style] ? STYLES[cfg.style][1] : STYLES.cinematic[1]) + (cfg.styleExtra ? ", " + cfg.styleExtra : "");
+const SYS_BIBLE = `You are the art director of an animated story video. Read the script and return ONLY one JSON object, no commentary:
+{"characters":[{"name":"...","look":"..."}],"locations":[{"name":"...","look":"..."}]}
+Rules:
+- "look" is ONE self-contained visual description (40-90 words) that will be pasted into every picture prompt, so the same person/place is drawn consistently: age, skin tone, face, hair, eyes, build, EXACT clothing with colours and fabrics, jewellery, accessories, held objects, animals, distinctive marks. Never write "as before".
+- Copy every appearance detail the script states, exactly (skin tone, clothes, colours, weapons, animals, jewellery). Fill missing details with tasteful, period-appropriate choices that fit the story, and keep them fixed.
+- Include every named or recurring character (max 8) and every distinct place (max 8: setting, architecture, lighting, season, key objects, background landmarks).
+- Describe appearance only, not actions or story.`;
+const SYS_SHOTS = `You are a film director planning shots for an animated story video. Return ONLY one JSON object, no commentary:
+{"shots":[{"from":1,"chars":["Name"],"loc":"Location name","shot":"wide establishing shot","action":"what is visibly happening, concrete and drawable","mood":"light, time of day, atmosphere","cam":"push-in"}]}
+Rules:
+- Make exactly the requested number of shots (fewer only if the scene has fewer sentences). "from" is the 1-based number of the first sentence that the shot illustrates; shots go in story order and "from" strictly increases, the first shot has from=1.
+- "chars" uses names from the character list exactly, only for people visible in that shot. "loc" uses a name from the location list.
+- "shot" varies (wide, medium, close-up, over-the-shoulder, low angle, aerial, detail). "action" describes a single frozen moment: poses, expressions, objects, what the camera sees. No dialogue, no text on screen.
+- "cam" is one of: push-in, pull-out, pan-left, pan-right, tilt-up, tilt-down, still.`;
+
+function heuristicShots(scene, n) {
+  const sents = sentencesOf(scene.text), out = [];
+  n = clamp(n, 1, Math.max(1, sents.length));
+  for (let i = 0; i < n; i++) {
+    const from = Math.floor((i * sents.length) / n) + 1;
+    const line = sents[from - 1] || scene.title || "";
+    out.push({ from, chars: [], loc: "", shot: ["wide establishing shot", "medium shot", "close-up", "wide shot"][i % 4], action: line, mood: "", cam: CAMS[i % 4] });
+  }
+  return out;
+}
+function wantShots(scene) {
+  const words = ((scene.title || "") + " " + (scene.text || "")).split(/\s+/).length;
+  const secs = words / 2.6, per = DENSITY[cfg.density]?.[1] || 6;
+  return clamp(Math.round(secs / per), 1, 6);
+}
+const findBy = (list, name) => list.find((x) => x.name.trim().toLowerCase() === String(name || "").trim().toLowerCase());
+export function buildPrompt(shot) {
+  const chars = (shot.chars || []).map((n) => findBy(bible.characters, n)).filter(Boolean);
+  const loc = findBy(bible.locations, shot.loc);
+  const cap = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+  for (const n of [320, 220, 150]) {
+    const parts = [
+      styleText(), shot.shot, shot.action,
+      chars.map((c) => `${c.name}: ${cap(c.look, n)}`).join("; "),
+      loc ? `Setting: ${cap(loc.look, n)}` : shot.loc, shot.mood,
+      "16:9 widescreen composition, no text, no captions, no watermark",
+    ].filter(Boolean);
+    const p = parts.join(". ");
+    if (p.length <= 1900 || n === 150) return cap(p, 1950);
+  }
+}
+function newShot(raw, i, scene) {
+  const sh = {
+    from: clamp(parseInt(raw.from, 10) || 1, 1, Math.max(1, sentencesOf(scene.text).length)),
+    chars: Array.isArray(raw.chars) ? raw.chars.map(String) : [], loc: String(raw.loc || ""), shot: String(raw.shot || ""), action: String(raw.action || ""),
+    mood: String(raw.mood || ""), cam: CAMS.includes(raw.cam) ? raw.cam : CAMS[i % 4], custom: false, seed: 1000 + hash(scene.title + scene.text) % 9000 + i * 7, key: null, dirty: false,
+  };
+  sh.prompt = buildPrompt(sh);
+  return sh;
+}
+
+async function planStory() {
+  const scenes = deps.getScenes();
+  if (!scenes.length) return setStatus("Split your script into scenes first.");
+  if (busy) return;
+  busy = true; stopFlag = false; setBusy(true);
+  try {
+    const full = scenes.map((s, i) => `SCENE ${i + 1}${s.title ? " — " + s.title : ""}\n${s.text}`).join("\n\n");
+    let usedAI = cfg.textMode !== "demo";
+    if (usedAI) {
+      setStatus("Reading your whole script and designing characters and places…");
+      try {
+        const j = await chatJSON([{ role: "system", content: SYS_BIBLE + `\nVisual style of the film: ${styleText()}.` }, { role: "user", content: full }], { maxTokens: 3000, temperature: 0.4 });
+        bible.characters = (j.characters || []).filter((c) => c && c.name && c.look).slice(0, 8).map((c) => ({ name: String(c.name), look: String(c.look), photo: "" }));
+        bible.locations = (j.locations || []).filter((c) => c && c.name && c.look).slice(0, 8).map((c) => ({ name: String(c.name), look: String(c.look) }));
+      } catch (e) { usedAI = false; setStatus("The text AI failed (" + e.message + "). Using a simple plan instead, you can still edit everything."); await sleep(1500); }
+    }
+    if (!usedAI) {
+      bible.characters = bible.characters.length ? bible.characters : guessNames(scenes).map((n) => ({ name: n, look: "", photo: "" }));
+      bible.locations = bible.locations.length ? bible.locations : [];
+    }
+    renderBible(); saveBible();
+    const charList = bible.characters.map((c) => c.name).join(", ") || "(none)", locList = bible.locations.map((c) => c.name).join(", ") || "(none)";
+    for (let i = 0; i < scenes.length; i++) {
+      if (stopFlag) break;
+      const s = scenes[i], n = wantShots(s), sents = sentencesOf(s.text);
+      setStatus(`Planning camera shots… scene ${i + 1} of ${scenes.length}`); setBar((i + 1) / scenes.length);
+      let raws = null;
+      if (usedAI) {
+        try {
+          const msg = `Characters: ${charList}\nLocations: ${locList}\nRequested number of shots: ${Math.min(n, sents.length)}\nSCENE ${i + 1}${s.title ? " — " + s.title : ""}\n` + sents.map((x, k) => `[${k + 1}] ${x}`).join("\n");
+          const j = await chatJSON([{ role: "system", content: SYS_SHOTS }, { role: "user", content: msg }], { maxTokens: 1800, temperature: 0.6 });
+          if (Array.isArray(j.shots) && j.shots.length) raws = j.shots;
+        } catch (e) { console.warn("shot planning failed for scene", i + 1, e); }
+      }
+      if (!raws) raws = heuristicShots(s, n);
+      raws[0].from = 1;
+      let prev = 0; raws = raws.filter((r) => { const f = parseInt(r.from, 10) || prev + 1; if (f <= prev) return false; prev = f; return true; });
+      const old = s.shots || [];
+      s.shots = raws.slice(0, 6).map((r, k) => { const sh = newShot(r, k, s); const o = old[k]; if (o && o.custom) { sh.prompt = o.prompt; sh.custom = true; } return sh; });
+    }
+    deps.changed(); renderShots();
+    setStatus(stopFlag ? "Stopped." : "Story planned. Check the characters and shots below (edit anything), then press “2. Paint all pictures”.");
+  } catch (e) { console.error(e); setStatus("Error: " + e.message); }
+  finally { busy = false; setBusy(false); setBar(0); }
+}
+function guessNames(scenes) {
+  const text = scenes.map((s) => s.text).join(" "), counts = new Map();
+  for (const m of text.matchAll(/(?<![.!?]\s)(?<!^)\b([A-Z][a-z]{2,})\b/g)) counts.set(m[1], (counts.get(m[1]) || 0) + 1);
+  const skip = new Set("The This That There Their They But And Under Behind Years People From Because Without One Two Colourful Taj".split(" "));
+  return [...counts].filter(([n, c]) => c >= 2 && !skip.has(n)).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([n]) => n);
+}
+
+/* ------------------------------------------------------------------ painting */
+async function paintShots(list, label) {
+  if (busy) return;
+  busy = true; stopFlag = false; setBusy(true);
+  let done = 0, failed = 0;
+  const conc = cfg.imageMode === "pollinations" ? 1 : cfg.imageMode === "demo" ? 3 : 2;
+  const queue = list.slice();
+  const work = async () => {
+    while (queue.length && !stopFlag) {
+      const { scene, shot } = queue.shift();
+      if (!shot.custom) shot.prompt = buildPrompt(shot);
+      shot.busy = true; renderShots();
+      try {
+        const blob = await makeImage(shot.prompt, shot.seed);
+        await setShotImage(shot, blob, "img:" + hash(shot.prompt + "|" + shot.seed + "|" + cfg.imageMode + cfg.iModel) + ":" + Date.now().toString(36));
+      } catch (e) { failed++; shot.err = e.message; console.warn(e); }
+      shot.busy = false; done++;
+      setStatus(`${label} ${done} of ${list.length}${failed ? ` (${failed} failed, tap Regenerate on them)` : ""}…`); setBar(done / list.length);
+      renderShots(); deps.changed(true);
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: conc }, work));
+    setStatus(stopFlag ? "Stopped. Finished pictures are kept." : failed ? `Done, but ${failed} picture(s) failed: ${list.find((x) => x.shot.err)?.shot.err}` : "All pictures ready. Generate the voice-over (section 2) if you have not yet, then preview.");
+  } finally { busy = false; setBusy(false); setBar(0); deps.changed(); renderShots(); }
+}
+function allShots(onlyMissing) {
+  const out = [];
+  for (const scene of deps.getScenes()) for (const shot of scene.shots || []) {
+    if (onlyMissing && shot.img && !shot.dirty) continue;
+    out.push({ scene, shot });
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ UI */
+function setStatus(t) { const e = $("aiStatus"); if (e) e.textContent = t; }
+function setBar(v) { const b = $("aiBar"); if (!b) return; b.hidden = !v; b.value = v || 0; }
+function setBusy(on) {
+  for (const id of ["aiPlan", "aiGen", "aiTest"]) { const e = $(id); if (e) e.disabled = on; }
+  const st = $("aiStop"); if (st) st.hidden = !on;
+}
+function saveCfg() { try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (e) { /* ignore */ } }
+function saveBible() { try { localStorage.setItem(BIBLE_KEY, JSON.stringify({ characters: bible.characters.map((c) => ({ name: c.name, look: c.look, photo: c.photo || "" })), locations: bible.locations })); } catch (e) { /* ignore */ } }
+
+const MODES = { demo: "Offline demo (no AI)", worker: "My free Cloudflare Worker (recommended)", openai: "OpenAI-compatible service (key)", pollinations: "Pollinations (no key, very slow)" };
+function renderFields() {
+  const box = $("aiFields"); if (!box) return;
+  const f = (k, label, ph, type = "text") => `<label>${label}<input data-k="${k}" type="${type}" value="${esc(cfg[k])}" placeholder="${esc(ph || "")}" autocomplete="off"></label>`;
+  let h = "";
+  if (cfg.textMode === "worker" || cfg.imageMode === "worker") h += `<div class="row">${f("workerUrl", "Worker address", "https://your-worker.your-name.workers.dev")}${f("token", "Worker password (optional)", "", "password")}</div>`;
+  if (cfg.textMode === "openai") h += `<div class="row">${f("tBase", "Text AI base address", "https://…/v1")}${f("tModel", "Text model", "")}${f("tKey", "Text AI key", "", "password")}</div>`;
+  if (cfg.imageMode === "openai") h += `<div class="row">${f("iBase", "Picture AI base address", "https://…/v1")}${f("iModel", "Picture model", "")}${f("iSize", "Size", "1536x1024")}${f("iKey", "Picture AI key", "", "password")}</div>`;
+  if (cfg.imageMode === "pollinations") h += `<p class="hint">Pollinations allows about one picture every 45 seconds, so 30 pictures take 25+ minutes. Fine for a test, too slow for real work.</p>`;
+  box.innerHTML = h;
+  box.querySelectorAll("input").forEach((i) => { i.oninput = () => { cfg[i.dataset.k] = i.value.trim(); saveCfg(); }; });
+}
+function renderBible() {
+  const box = $("aiBible"); if (!box) return;
+  const card = (kind, it, i, withPhoto) => `<div class="bcard" data-kind="${kind}" data-i="${i}">
+      <div class="bhead"><input class="bname" value="${esc(it.name)}" placeholder="${kind === "c" ? "Character name" : "Place name"}">
+      ${withPhoto ? `<label class="photo ghostlike">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : "＋ photo"}<input type="file" accept="image/*" hidden></label>` : ""}
+      <button class="ghost small" data-act="del">✕</button></div>
+      <textarea class="blook" rows="3" placeholder="Describe exactly how it looks: skin tone, clothes, colours, jewellery, objects…">${esc(it.look)}</textarea></div>`;
+  box.innerHTML = `<h3>Characters <small>(edit freely: these exact words go into every picture)</small></h3>${bible.characters.map((c, i) => card("c", c, i, true)).join("")}<button class="ghost small" id="addChar">＋ Add character</button>
+    <h3>Places</h3>${bible.locations.map((c, i) => card("l", c, i, false)).join("")}<button class="ghost small" id="addLoc">＋ Add place</button>`;
+  box.querySelectorAll(".bcard").forEach((el) => {
+    const list = el.dataset.kind === "c" ? bible.characters : bible.locations, it = list[+el.dataset.i];
+    el.querySelector(".bname").oninput = (e) => { it.name = e.target.value; saveBible(); };
+    el.querySelector(".blook").oninput = (e) => { it.look = e.target.value; saveBible(); };
+    el.querySelector('[data-act="del"]').onclick = () => { list.splice(+el.dataset.i, 1); saveBible(); renderBible(); };
+    const file = el.querySelector('input[type=file]');
+    if (file) file.onchange = async () => {
+      const f = file.files[0]; if (!f) return;
+      try {
+        const url = await shrink(f, 640); it.photo = await shrink(f, 96);
+        setStatus("Reading the photo…"); const d = await describePhoto(url);
+        if (d) { it.look = (it.look ? it.look + " " : "") + d.trim(); setStatus("Photo described and added to this character. Check the text."); } else setStatus("Could not read the photo; describe the character in words.");
+      } catch (e) { setStatus("Photo: " + e.message); }
+      saveBible(); renderBible();
+    };
+  });
+  $("addChar").onclick = () => { bible.characters.push({ name: "New character", look: "", photo: "" }); renderBible(); };
+  $("addLoc").onclick = () => { bible.locations.push({ name: "New place", look: "" }); renderBible(); };
+}
+function shrink(file, max) {
+  return new Promise((res, rej) => {
+    const im = new Image(), u = URL.createObjectURL(file);
+    im.onload = () => { const k = Math.min(1, max / Math.max(im.width, im.height)), c = document.createElement("canvas"); c.width = Math.round(im.width * k); c.height = Math.round(im.height * k); c.getContext("2d").drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(u); res(c.toDataURL("image/jpeg", 0.8)); };
+    im.onerror = () => rej(new Error("could not open that picture")); im.src = u;
+  });
+}
+export function renderShots() {
+  const box = $("aiShots"); if (!box) return;
+  const scenes = deps.getScenes();
+  box.innerHTML = scenes.map((s, si) => !(s.shots && s.shots.length) ? "" : `<h3>Scene ${si + 1}${s.title ? " — " + esc(s.title) : ""}</h3><div class="shots">${s.shots.map((sh, k) => `
+    <div class="shot" data-s="${si}" data-k="${k}">
+      <div class="thumb">${sh.url ? `<img src="${esc(sh.url)}" alt="">` : `<span>${sh.busy ? "painting…" : "no picture yet"}</span>`}${sh.busy ? '<i class="spin"></i>' : ""}</div>
+      <textarea rows="4">${esc(sh.prompt)}</textarea>
+      ${sh.err ? `<div class="err">${esc(sh.err.slice(0, 160))}</div>` : sh.dirty ? '<div class="hint">Prompt changed, regenerate to update</div>' : ""}
+      <div class="srow"><select>${CAMS.map((c) => `<option ${c === sh.cam ? "selected" : ""}>${c}</option>`).join("")}</select>
+      <button class="ghost small" data-act="re">↻</button><label class="ghost small up">⬆<input type="file" accept="image/*" hidden></label></div>
+    </div>`).join("")}</div>`).join("");
+  box.querySelectorAll(".shot").forEach((el) => {
+    const scene = scenes[+el.dataset.s], sh = scene.shots[+el.dataset.k];
+    el.querySelector("textarea").oninput = (e) => { sh.prompt = e.target.value; sh.custom = true; sh.dirty = true; deps.changed(true); };
+    el.querySelector("select").onchange = (e) => { sh.cam = e.target.value; deps.changed(); };
+    el.querySelector('[data-act="re"]').onclick = () => { if (busy) return; sh.seed = 1 + Math.floor(Math.random() * 99999); paintShots([{ scene, shot: sh }], "Painting"); };
+    el.querySelector(".up input").onchange = async (e) => { const f = e.target.files[0]; if (!f) return; await setShotImage(sh, f, "up:" + hash(f.name + f.size) + ":" + Date.now().toString(36)); sh.custom = true; deps.changed(); renderShots(); };
+  });
+}
+
+export function initStudio(d) {
+  deps = d;
+  try { Object.assign(cfg, JSON.parse(localStorage.getItem(CFG_KEY) || "{}")); } catch (e) { /* ignore */ }
+  try { const b = JSON.parse(localStorage.getItem(BIBLE_KEY) || "null"); if (b) bible = { characters: b.characters || [], locations: b.locations || [] }; } catch (e) { /* ignore */ }
+  const fill = (id, entries, key) => { const sel = $(id); sel.innerHTML = Object.entries(entries).map(([k, v]) => `<option value="${k}">${Array.isArray(v) ? v[0] : v}</option>`).join(""); sel.value = cfg[key]; sel.onchange = () => { cfg[key] = sel.value; saveCfg(); renderFields(); }; };
+  fill("aiTextMode", MODES, "textMode"); fill("aiImageMode", MODES, "imageMode");
+  fill("aiStyle", STYLES, "style"); fill("aiDensity", DENSITY, "density");
+  $("aiStyleExtra").value = cfg.styleExtra; $("aiStyleExtra").oninput = (e) => { cfg.styleExtra = e.target.value; saveCfg(); };
+  renderFields(); renderBible();
+  $("aiPlan").onclick = planStory;
+  $("aiGen").onclick = () => { if (!allShots().length) return setStatus("Press “1. Plan story with AI” first."); const l = allShots(true); if (!l.length) return setStatus("All pictures are already painted. Use ↻ on a picture to redo it."); paintShots(l, "Painting"); };
+  $("aiStop").onclick = () => { stopFlag = true; setStatus("Stopping after the current picture…"); };
+  $("aiTest").onclick = async () => {
+    if (busy) return; setBusy(true);
+    try {
+      setStatus("Testing the story brain…");
+      if (cfg.textMode !== "demo") { const a = await chat([{ role: "user", content: "Reply with exactly: OK" }], { maxTokens: 20, temperature: 0 }); setStatus("Story brain answered: " + a.trim().slice(0, 40) + ". Testing the picture maker…"); }
+      const b = await makeImage("a red apple on a wooden table, studio light", 7);
+      const u = URL.createObjectURL(b); $("aiStatus").innerHTML = `Connection works. Test picture: <img src="${u}" style="height:60px;vertical-align:middle;border-radius:6px">`;
+    } catch (e) { setStatus("Test failed: " + e.message); }
+    finally { setBusy(false); }
+  };
+  renderShots();
+}
