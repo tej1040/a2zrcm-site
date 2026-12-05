@@ -26,7 +26,7 @@ const DEFAULT_CFG = {
   workerUrl: "", token: "",
   tBase: "https://generativelanguage.googleapis.com/v1beta/openai", tKey: "", tModel: "gemini-2.5-flash",
   iBase: "https://api.openai.com/v1", iKey: "", iModel: "gpt-image-1", iSize: "1536x1024",
-  style: "cinematic", styleExtra: "", density: "normal",
+  style: "cinematic", styleExtra: "", density: "normal", fx3d: true, fxAmbient: true,
 };
 let cfg = { ...DEFAULT_CFG };
 let bible = { characters: [], locations: [] };
@@ -60,6 +60,7 @@ export function shotWindows(scene) {
 export function shotsReady(scene) {
   return scene.visual === "animation" && !!(scene.shots && scene.shots.length) && scene.shots.every((s) => s.img);
 }
+export const fx = () => ({ d3: !!cfg.fx3d, amb: !!cfg.fxAmbient });
 export const serializeShots = (scene) => (scene.shots || []).map(({ from, chars, loc, shot, action, mood, cam, prompt, custom, seed, key, dirty }) => ({ from, chars, loc, shot, action, mood, cam, prompt, custom: !!custom, seed, key: key || null, dirty: !!dirty }));
 export function reviveShots(raw) {
   if (!Array.isArray(raw)) return undefined;
@@ -75,20 +76,21 @@ async function toBitmap(blob) {
 async function setShotImage(shot, blob, key) {
   const bmp = await toBitmap(blob);
   if (shot.url) URL.revokeObjectURL(shot.url);
-  shot.img = bmp; shot.blob = blob; shot.url = URL.createObjectURL(blob); shot.key = key; shot.dirty = false; shot.err = "";
+  shot.img = bmp; shot.blob = blob; shot.url = URL.createObjectURL(blob); shot.key = key; shot.dirty = false; shot.err = ""; shot.depth = null; shot._fx = null;
   deps.idbPut(key, blob);
 }
 export async function attachImages(scenes) {
   for (const s of scenes) for (const sh of s.shots || []) {
     if (sh.img || !sh.key) continue;
-    try { const b = await deps.idbGet(sh.key); if (b) { const bmp = await toBitmap(b); sh.img = bmp; sh.blob = b; sh.url = URL.createObjectURL(b); } } catch (e) { /* ignore */ }
+    try { const b = await deps.idbGet(sh.key); if (b) { const bmp = await toBitmap(b); sh.img = bmp; sh.blob = b; sh.url = URL.createObjectURL(b); const d = await deps.idbGet(sh.key + ":d"); if (d && d.data) sh.depth = d; } } catch (e) { /* ignore */ }
   }
   renderShots();
 }
 export function pictureNote(scene) {
   if (!scene.shots || !scene.shots.length) return "";
   const n = scene.shots.filter((s) => s.img).length;
-  return `AI pictures: ${n}/${scene.shots.length} ready`;
+  const d = scene.shots.filter((s) => s.depth).length;
+  return `AI pictures: ${n}/${scene.shots.length} ready` + (cfg.fx3d && n ? ` · 3D depth ${d}/${n}` : "");
 }
 
 /* ------------------------------------------------------------------ network */
@@ -343,6 +345,7 @@ async function paintShots(list, label) {
     await Promise.all(Array.from({ length: conc }, work));
     setStatus(stopFlag ? "Stopped. Finished pictures are kept." : failed ? `Done, but ${failed} picture(s) failed: ${list.find((x) => x.shot.err)?.shot.err}` : "All pictures ready. Generate the voice-over (section 2) if you have not yet, then preview.");
   } finally { busy = false; setBusy(false); setBar(0); deps.changed(); renderShots(); }
+  if (!stopFlag) await addDepth(allShots());
 }
 function allShots(onlyMissing) {
   const out = [];
@@ -351,6 +354,69 @@ function allShots(onlyMissing) {
     out.push({ scene, shot });
   }
   return out;
+}
+
+
+/* ------------------------------------------------------------------ 3D depth (free, in the browser) */
+let dw = null, dId = 1, depthBroken = false;
+const dPending = new Map();
+function getDepthWorker() {
+  if (dw) return dw;
+  dw = new Worker("depth-worker.js?v=7", { type: "module" });
+  dw.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === "progress") {
+      const p = m.p || {};
+      if (p.status === "progress" && p.total > 5e6) setStatus(`Downloading the 3D depth model (first time only)… ${Math.round((p.loaded / p.total) * 100)}%`);
+      return;
+    }
+    const h = dPending.get(m.id); if (!h) return; dPending.delete(m.id);
+    if (m.type === "depth") h.res(m); else h.rej(new Error(m.message || "depth failed"));
+  };
+  dw.onerror = () => { for (const h of dPending.values()) h.rej(new Error("the depth worker could not start")); dPending.clear(); dw = null; };
+  return dw;
+}
+function estimateDepth(blob) {
+  return new Promise((res, rej) => {
+    const id = dId++; dPending.set(id, { res, rej });
+    try { getDepthWorker().postMessage({ type: "depth", id, blob }); } catch (e) { dPending.delete(id); return rej(e); }
+    setTimeout(() => { if (dPending.has(id)) { dPending.delete(id); rej(new Error("depth took too long")); } }, 8 * 60 * 1000);
+  });
+}
+// Fallback when the depth model cannot run: ground is near, sky is far, centre slightly nearer.
+function fakeDepth() {
+  const w = 320, h = 180, data = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const v = 0.12 + 0.62 * Math.pow(y / h, 1.3) + 0.2 * (1 - Math.min(1, Math.hypot((x - w / 2) / (w / 2), (y - h * 0.6) / (h * 0.7))));
+    data[y * w + x] = Math.round(255 * clamp(v, 0, 1));
+  }
+  return { w, h, data };
+}
+let depthRunning = false;
+async function addDepth(list) {
+  if (!cfg.fx3d || depthRunning) return;
+  const todo = list.filter(({ shot }) => shot.img && !shot.depth && shot.key);
+  if (!todo.length) return;
+  depthRunning = true; setBusy(true);
+  let done = 0, fake = 0;
+  try {
+    for (const { shot } of todo) {
+      if (stopFlag) break;
+      let d = null;
+      try { d = await deps.idbGet(shot.key + ":d"); } catch (e) { /* ignore */ }
+      if (!d && !depthBroken) {
+        try {
+          setStatus(`Preparing 3D depth… ${done + 1} of ${todo.length}${done === 0 ? " (the first one can take a minute while the model loads)" : ""}`);
+          const r = await estimateDepth(shot.blob);
+          d = { w: r.w, h: r.h, data: r.data };
+        } catch (e) { depthBroken = true; console.warn("depth model failed", e); setStatus("The depth model could not run on this device (" + e.message + "). Using a simple depth guess instead."); await sleep(1200); }
+      }
+      if (!d) { d = fakeDepth(); fake++; }
+      shot.depth = d; deps.idbPut(shot.key + ":d", d);
+      done++; setBar(done / todo.length); deps.changed(true);
+    }
+    setStatus(fake ? `3D camera ready (simple depth on ${fake} picture${fake > 1 ? "s" : ""}).` : "3D camera ready.");
+  } finally { depthRunning = false; setBusy(false); setBar(0); renderShots(); deps.changed(); }
 }
 
 /* ------------------------------------------------------------------ UI */
@@ -439,6 +505,10 @@ export function initStudio(d) {
   fill("aiStyle", STYLES, "style"); fill("aiDensity", DENSITY, "density");
   $("aiStyleExtra").value = cfg.styleExtra; $("aiStyleExtra").oninput = (e) => { cfg.styleExtra = e.target.value; saveCfg(); };
   renderFields(); renderBible();
+  const c3 = $("fx3d"), ca = $("fxAmbient");
+  c3.checked = !!cfg.fx3d; ca.checked = !!cfg.fxAmbient;
+  c3.onchange = () => { cfg.fx3d = c3.checked; saveCfg(); deps.changed(true); if (cfg.fx3d && !busy) addDepth(allShots()); };
+  ca.onchange = () => { cfg.fxAmbient = ca.checked; saveCfg(); deps.changed(true); };
   $("aiPlan").onclick = planStory;
   $("aiGen").onclick = () => { if (!allShots().length) return setStatus("Press “1. Plan story with AI” first."); const l = allShots(true); if (!l.length) return setStatus("All pictures are already painted. Use ↻ on a picture to redo it."); paintShots(l, "Painting"); };
   $("aiStop").onclick = () => { stopFlag = true; setStatus("Stopping after the current picture…"); };
