@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Script to Video</title>
-  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
   <main>
@@ -54,8 +54,36 @@
       <p id="status" class="hint"></p>
     </section>
 
+    <section id="studioSection" hidden>
+      <h2>3. AI pictures <span class="tag">recommended</span></h2>
+      <p class="hint">An AI reads your whole script, writes a character and place sheet (skin tone, clothes, jewellery, props…), plans camera shots, and paints one picture per shot. The video then moves a camera over those pictures with your voice and subtitles. Without AI the tool falls back to the simple built-in cartoon scenes.</p>
+      <details id="aiSettings" open>
+        <summary>Connect AI</summary>
+        <div class="row">
+          <label>Story brain (text AI) <select id="aiTextMode"></select></label>
+          <label>Picture maker <select id="aiImageMode"></select></label>
+        </div>
+        <div id="aiFields"></div>
+        <div class="row"><button id="aiTest" class="ghost">Test connection</button></div>
+      </details>
+      <div class="row">
+        <label>Look <select id="aiStyle"></select></label>
+        <label>Extra style words <input id="aiStyleExtra" placeholder="e.g. Mughal art, golden hour"></label>
+        <label>Pictures per scene <select id="aiDensity"></select></label>
+      </div>
+      <div class="row">
+        <button id="aiPlan">1. Plan story with AI</button>
+        <button id="aiGen">2. Paint all pictures</button>
+        <button id="aiStop" class="ghost" hidden>Stop</button>
+      </div>
+      <progress id="aiBar" value="0" max="1" hidden></progress>
+      <p id="aiStatus" class="hint"></p>
+      <div id="aiBible"></div>
+      <div id="aiShots"></div>
+    </section>
+
     <section id="previewSection" hidden>
-      <h2>3. Preview</h2>
+      <h2>4. Preview</h2>
       <canvas id="stage" width="1280" height="720"></canvas>
       <div class="scrubrow">
         <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Seek">
@@ -69,7 +97,7 @@
     </section>
 
     <section id="exportSection" hidden>
-      <h2>4. Export</h2>
+      <h2>5. Export</h2>
       <p class="hint">The video is recorded in real time, so keep this tab open and on screen until it finishes.</p>
       <div class="row">
         <button id="export">Export video</button>
@@ -86,6 +114,6 @@
       </div>
     </section>
   </main>
-  <script type="module" src="app.js?v=5"></script>
+  <script type="module" src="app.js?v=6"></script>
 </body>
 </html>
