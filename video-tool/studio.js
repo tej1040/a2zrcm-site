@@ -93,6 +93,54 @@ export function pictureNote(scene) {
   return `AI pictures: ${n}/${scene.shots.length} ready` + (cfg.fx3d && n ? ` · 3D depth ${d}/${n}` : "");
 }
 
+
+/* ------------------------------------------------------------------ free-allowance meter (an ESTIMATE) */
+const USAGE_KEY = "s2v:usage:v1";
+const DAILY_FREE = 10000;          // Cloudflare Workers AI free neurons per day
+const IMG_NEURONS = 58;            // FLUX schnell, 1024x1024, 4 steps (about)
+const utcDay = () => new Date().toISOString().slice(0, 10);
+function readUsage() { try { const u = JSON.parse(localStorage.getItem(USAGE_KEY) || "null"); if (u && u.day === utcDay()) return u; } catch (e) { /* ignore */ } return { day: utcDay(), n: 0, pics: 0, calls: 0 }; }
+function addUsage(n, kind) {
+  if (!(n > 0)) return;
+  const u = readUsage(); u.n += n; if (kind === "img") u.pics++; else u.calls++;
+  try { localStorage.setItem(USAGE_KEY, JSON.stringify(u)); } catch (e) { /* ignore */ }
+  renderQuota();
+}
+const chatNeurons = (messages, out) => Math.round((JSON.stringify(messages).length / 3.6) * 26668 / 1e6 + (out.length / 3.6) * 204805 / 1e6);
+function renderQuota(extra) {
+  const box = $("aiQuota"); if (!box) return;
+  if (cfg.textMode !== "worker" && cfg.imageMode !== "worker") { box.innerHTML = "The free-allowance meter only applies to the Cloudflare Worker option."; return; }
+  const u = readUsage(), left = Math.max(0, DAILY_FREE - u.n), pct = Math.min(100, Math.round((u.n / DAILY_FREE) * 100));
+  const now = new Date(), reset = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1), mins = Math.max(0, Math.round((reset - now.getTime()) / 60000));
+  box.innerHTML = `<div class="qtop"><b>Free AI left today: ≈ ${left.toLocaleString()} of ${DAILY_FREE.toLocaleString()}</b><span>≈ ${Math.floor(left / IMG_NEURONS)} more pictures</span></div>
+    <div class="qbar"><i style="width:${pct}%" class="${pct > 85 ? "hot" : ""}"></i></div>
+    <div class="qnote">Used here today: ${u.n.toLocaleString()} (${u.pics} pictures, ${u.calls} text calls). Resets in ${Math.floor(mins / 60)}h ${mins % 60}m (00:00 UTC = 5:30 am India).${extra ? " " + extra : ""}
+    <br>This is an estimate counted by this browser only. The exact figure is in Cloudflare → Workers AI. <a href="#" id="aiQuotaReset">Reset count</a></div>`;
+  const r = $("aiQuotaReset"); if (r) r.onclick = (e) => { e.preventDefault(); try { localStorage.removeItem(USAGE_KEY); } catch (er) { /* ignore */ } renderQuota(); };
+}
+export function neuronEstimate(pictures) { return pictures * IMG_NEURONS; }
+function warnIfShort(pictures) {
+  if (cfg.imageMode !== "worker") return;
+  const need = pictures * IMG_NEURONS, left = DAILY_FREE - readUsage().n;
+  renderQuota(`This run needs ≈ ${need.toLocaleString()}${need > left ? " — more than is left, so the later pictures may fail until tomorrow. Press Stop and continue then, or use fewer pictures." : "."}`);
+}
+
+/* ------------------------------------------------------------------ cloud voice (Telugu etc., through your Worker) */
+export async function cloudSpeak(text, speaker) {
+  if (!cfg.workerUrl) throw new Error("Paste your Worker address first (section 3).");
+  const chunks = []; let cur = "";
+  for (const sent of String(text).split(/(?<=[.!?।॥])\s+/)) {
+    if ((cur + " " + sent).length > 1800 && cur) { chunks.push(cur); cur = sent; } else cur = cur ? cur + " " + sent : sent;
+  }
+  if (cur) chunks.push(cur);
+  const parts = [];
+  for (const c of chunks) {
+    const r = await http(wUrl() + "/tts", { method: "POST", headers: wHead(), body: JSON.stringify({ text: c, lang: "te-IN", speaker }) }, "Telugu voice", 3);
+    parts.push(await r.arrayBuffer());
+  }
+  return parts;
+}
+
 /* ------------------------------------------------------------------ network */
 async function http(url, init, label, tries = 4) {
   let last;
@@ -124,7 +172,7 @@ async function chat(messages, { maxTokens = 3500, temperature = 0.5 } = {}) {
   if (m === "worker") {
     if (!cfg.workerUrl) throw new Error("Paste your Worker address first.");
     const r = await http(wUrl() + "/chat", { method: "POST", headers: wHead(), body: JSON.stringify({ messages, max_tokens: maxTokens, temperature }) }, "Story brain");
-    const j = await r.json(); if (!j.text) throw new Error("Story brain returned nothing."); return j.text;
+    const j = await r.json(); if (!j.text) throw new Error("Story brain returned nothing."); addUsage(typeof j.neurons === "number" ? j.neurons : chatNeurons(messages, j.text), "chat"); return j.text;
   }
   if (m === "pollinations") {
     const r = await http("https://text.pollinations.ai/openai", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "openai", messages, temperature }) }, "Story brain");
@@ -168,6 +216,7 @@ async function makeImage(prompt, seed) {
   if (m === "worker") {
     if (!cfg.workerUrl) throw new Error("Paste your Worker address first.");
     const r = await http(wUrl() + "/image", { method: "POST", headers: wHead(), body: JSON.stringify({ prompt, seed, width: 1344, height: 768 }) }, "Picture maker");
+    const nh = Number(r.headers.get("x-neurons")); addUsage(nh > 0 ? nh : IMG_NEURONS, "img");
     return await r.blob();
   }
   if (m === "pollinations") {
@@ -218,8 +267,9 @@ Rules:
 - "look" is ONE self-contained visual description (40-90 words) that will be pasted into every picture prompt, so the same person/place is drawn consistently: age, skin tone, face, hair, eyes, build, EXACT clothing with colours and fabrics, jewellery, accessories, held objects, animals, distinctive marks. Never write "as before".
 - Copy every appearance detail the script states, exactly (skin tone, clothes, colours, weapons, animals, jewellery). Fill missing details with tasteful, period-appropriate choices that fit the story, and keep them fixed.
 - Include every named or recurring character (max 8) and every distinct place (max 8: setting, architecture, lighting, season, key objects, background landmarks).
-- Describe appearance only, not actions or story.`;
-const SYS_SHOTS = `You are a film director planning shots for an animated story video. Return ONLY one JSON object, no commentary:
+- Describe appearance only, not actions or story.
+- The script may be in any language (Telugu, Hindi, ...). ALWAYS write names' looks and all descriptions in English; keep character names as written.`;
+const SYS_SHOTS = `You are a film director planning shots for an animated story video. The script may be in any language; write every field you return (except the quoted spoken line, if any) in English. Return ONLY one JSON object, no commentary:
 {"shots":[{"from":1,"chars":["Name"],"loc":"Location name","shot":"wide establishing shot","action":"what is visibly happening, concrete and drawable","mood":"light, time of day, atmosphere","cam":"push-in"}]}
 Rules:
 - Make exactly the requested number of shots (fewer only if the scene has fewer sentences). "from" is the 1-based number of the first sentence that the shot illustrates; shots go in story order and "from" strictly increases, the first shot has from=1.
@@ -502,17 +552,17 @@ export function initStudio(d) {
   if (!cfg.workerUrl) cfg.workerUrl = DEFAULT_CFG.workerUrl;           // address is built in; the password is typed once and remembered by the browser
   if (!cfg.migrated7) { cfg.migrated7 = true; if (cfg.textMode === "demo") cfg.textMode = "worker"; if (cfg.imageMode === "demo") cfg.imageMode = "worker"; saveCfg(); }
   try { const b = JSON.parse(localStorage.getItem(BIBLE_KEY) || "null"); if (b) bible = { characters: b.characters || [], locations: b.locations || [] }; } catch (e) { /* ignore */ }
-  const fill = (id, entries, key) => { const sel = $(id); sel.innerHTML = Object.entries(entries).map(([k, v]) => `<option value="${k}">${Array.isArray(v) ? v[0] : v}</option>`).join(""); sel.value = cfg[key]; sel.onchange = () => { cfg[key] = sel.value; saveCfg(); renderFields(); }; };
+  const fill = (id, entries, key) => { const sel = $(id); sel.innerHTML = Object.entries(entries).map(([k, v]) => `<option value="${k}">${Array.isArray(v) ? v[0] : v}</option>`).join(""); sel.value = cfg[key]; sel.onchange = () => { cfg[key] = sel.value; saveCfg(); renderFields(); renderQuota(); }; };
   fill("aiTextMode", MODES, "textMode"); fill("aiImageMode", MODES, "imageMode");
   fill("aiStyle", STYLES, "style"); fill("aiDensity", DENSITY, "density");
   $("aiStyleExtra").value = cfg.styleExtra; $("aiStyleExtra").oninput = (e) => { cfg.styleExtra = e.target.value; saveCfg(); };
-  renderFields(); renderBible();
+  renderFields(); renderBible(); renderQuota();
   const c3 = $("fx3d"), ca = $("fxAmbient");
   c3.checked = !!cfg.fx3d; ca.checked = !!cfg.fxAmbient;
   c3.onchange = () => { cfg.fx3d = c3.checked; saveCfg(); deps.changed(true); if (cfg.fx3d && !busy) addDepth(allShots()); };
   ca.onchange = () => { cfg.fxAmbient = ca.checked; saveCfg(); deps.changed(true); };
   $("aiPlan").onclick = planStory;
-  $("aiGen").onclick = () => { if (!allShots().length) return setStatus("Press “1. Plan story with AI” first."); const l = allShots(true); if (!l.length) return setStatus("All pictures are already painted. Use ↻ on a picture to redo it."); paintShots(l, "Painting"); };
+  $("aiGen").onclick = () => { if (!allShots().length) return setStatus("Press “1. Plan story with AI” first."); const l = allShots(true); if (!l.length) return setStatus("All pictures are already painted. Use ↻ on a picture to redo it."); warnIfShort(l.length); paintShots(l, "Painting"); };
   $("aiStop").onclick = () => { stopFlag = true; setStatus("Stopping after the current picture…"); };
   $("aiTest").onclick = async () => {
     if (busy) return; setBusy(true);
