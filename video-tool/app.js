@@ -3,6 +3,7 @@
 // voice played through an <audio> element, and video export (canvas + voice) to MP4/WebM.
 
 import { createStage } from "./stage.js?v=5";
+import { initStudio, shotsReady, shotWindows, serializeShots, reviveShots, attachImages, pictureNote, renderShots } from "./studio.js?v=6";
 
 const $ = (id) => document.getElementById(id);
 
@@ -35,7 +36,7 @@ const MOTIF_NAMES = {
   story: "Story: characters, places & props",
   abstract: "Abstract",
 };
-const STATE_KEY = "s2v:state:v4";
+const STATE_KEY = "s2v:state:v5";
 const LOAD_TIMEOUT = 10 * 60 * 1000;    // model download + init
 const GENERATE_TIMEOUT = 3 * 60 * 1000; // per scene
 
@@ -59,7 +60,7 @@ function saveState() {
       theme: $("theme").value,
       voice: $("voice").value,
       quality: $("quality").value,
-      scenes: scenes.map(({ title, text, visual, motif }) => ({ title, text, visual, motif: motif || "" })),
+      scenes: scenes.map((sc) => ({ title: sc.title, text: sc.text, visual: sc.visual, motif: sc.motif || "", shots: serializeShots(sc) })),
     }));
   } catch (e) { /* private mode or quota: ignore */ }
 }
@@ -68,29 +69,29 @@ function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveState,
 
 function openDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open("s2v", 1);
-    req.onupgradeneeded = () => req.result.createObjectStore("audio");
+    const req = indexedDB.open("s2v", 2);
+    req.onupgradeneeded = () => { for (const n of ["audio", "img"]) if (!req.result.objectStoreNames.contains(n)) req.result.createObjectStore(n); };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
-async function idbPut(key, value) {
+async function idbPut(key, value, store = "audio") {
   try {
     const db = await openDB();
     await new Promise((res, rej) => {
-      const tx = db.transaction("audio", "readwrite");
-      tx.objectStore("audio").put(value, key);
+      const tx = db.transaction(store, "readwrite");
+      tx.objectStore(store).put(value, key);
       tx.oncomplete = res;
       tx.onerror = tx.onabort = () => rej(tx.error);
     });
     db.close();
   } catch (e) { console.warn("Could not cache audio", e); }
 }
-async function idbGet(key) {
+async function idbGet(key, store = "audio") {
   try {
     const db = await openDB();
     const v = await new Promise((res, rej) => {
-      const r = db.transaction("audio").objectStore("audio").get(key);
+      const r = db.transaction(store).objectStore(store).get(key);
       r.onsuccess = () => res(r.result);
       r.onerror = () => rej(r.error);
     });
@@ -98,12 +99,12 @@ async function idbGet(key) {
     return v;
   } catch (e) { return undefined; }
 }
-async function idbPrune(keep) {
+async function idbPrune(keep, storeName = "audio") {
   try {
     const db = await openDB();
     await new Promise((res, rej) => {
-      const tx = db.transaction("audio", "readwrite");
-      const store = tx.objectStore("audio");
+      const tx = db.transaction(storeName, "readwrite");
+      const store = tx.objectStore(storeName);
       const r = store.getAllKeys();
       r.onsuccess = () => { for (const k of r.result) if (!keep.has(k)) store.delete(k); };
       tx.oncomplete = res;
@@ -150,10 +151,14 @@ async function restore() {
     text: String(s.text || ""),
     visual: VISUALS.includes(s.visual) ? s.visual : "animation",
     motif: typeof s.motif === "string" && MOTIF_NAMES[s.motif] !== undefined ? s.motif : "",
+    shots: reviveShots(s.shots),
   }));
   $("scenesSection").hidden = false;
+  $("studioSection").hidden = false;
   const keep = await attachCached();
   idbPrune(keep);
+  await attachImages(scenes);
+  idbPrune(new Set(scenes.flatMap((sc) => (sc.shots || []).map((x) => x.key).filter(Boolean))), "img");
   renderSceneList();
   const all = showStages();
   $("status").textContent = all
@@ -164,11 +169,17 @@ async function restore() {
 
 // ---------- Script -> scenes ----------
 function parseScript(raw) {
+  // a "Scene N" line always starts a new scene, even when the blank lines were lost in pasting
+  raw = raw.replace(/\r\n?/g, "\n").replace(/\n(?=[ \t]*(?:scene|chapter|part)\s*\d+\s*[\u2014\u2013:.\-])/gi, "\n\n");
   const blocks = raw.trim().split(/\n\s*\n/).filter(Boolean);
   const out = [];
+  const HEAD = /^\s*(?:scene|chapter|part)\s*\d+\s*(?:[\u2014\u2013:.\-]|$)/i;
+  if (blocks.length > 1 && !blocks[0].includes("\n") && !HEAD.test(blocks[0]) && !/^[#\[]/.test(blocks[0]) && blocks[0].length <= 110 && !/[.!?]$/.test(blocks[0].trim()) && blocks.slice(1).some((b) => HEAD.test(b))) {
+    out.push({ title: "", text: blocks.shift().trim(), visual: "animation", motif: "" }); // video title as an opening scene
+  }
   let pendingTitle = ""; // a heading on its own line belongs to the paragraph that follows it
   for (const block of blocks) {
-    let title = "", visual = "animation", motif = "";
+    let title = "", visual = "animation", motif = "", explicit = false;
     const body = [];
     for (const line of block.split("\n")) {
       const t = line.trim();
@@ -176,22 +187,22 @@ function parseScript(raw) {
       const atag = t.match(/^\[animation:\s*(\w+)\s*\]$/i);
       // "Scene 3 — Princes Fail", "Scene 3: Princes Fail", "Scene 3 - ...", "Scene 3. ..." -> title
       const sceneLine = t.match(/^(?:scene|chapter|part)\s*\d+\s*[—–:.\-]+\s*(.*)$/i);
-      if (sceneLine) title = sceneLine[1].trim();
+      if (sceneLine) { title = sceneLine[1].trim(); explicit = true; }
       else if (/^(?:scene|chapter|part)\s*\d+\s*$/i.test(t)) { /* bare "Scene 3" line: ignore */ }
       else if (tag) visual = tag[1].toLowerCase();
       else if (atag) { visual = "animation"; if (MOTIF_NAMES[atag[1].toLowerCase()] !== undefined) motif = atag[1].toLowerCase(); }
-      else if (t.startsWith("#")) title = t.replace(/^#+\s*/, "");
+      else if (t.startsWith("#")) { title = t.replace(/^#+\s*/, ""); explicit = true; }
       else if (t) body.push(t);
     }
     if (!VISUALS.includes(visual)) visual = "animation";
     const text = body.join(" ");
     if (!text && !title) continue;
     if (!text && title) { pendingTitle = title; continue; }
-    if (!title && pendingTitle) title = pendingTitle;
+    if (!title && pendingTitle) { title = pendingTitle; explicit = true; }
     pendingTitle = "";
     // Long paragraphs: split into ~2-sentence scenes
     const sentences = text.match(/[^.!?]+[.!?]+|\S[^.!?]*$/g) || [text];
-    if (sentences.length > 3) {
+    if (sentences.length > 3 && !explicit) {
       for (let i = 0; i < sentences.length; i += 2) {
         out.push({ title: i === 0 ? title : "", text: sentences.slice(i, i + 2).join(" ").trim(), visual, motif });
       }
@@ -228,7 +239,7 @@ function renderSceneList() {
     ta.value = s.text;
     const refresh = () => {
       const m = s.visual === "animation" ? ` · Animation: ${MOTIF_NAMES[motifOf(s)] || motifOf(s)}` : "";
-      dur.textContent = (isFresh(s) ? `Voice length: ${s.duration.toFixed(1)}s` : "Voice not generated yet") + m;
+      dur.textContent = (isFresh(s) ? `Voice length: ${s.duration.toFixed(1)}s` : "Voice not generated yet") + m + (pictureNote(s) ? " · " + pictureNote(s) : "");
       try {
         if (s.visual === "animation" && motifOf(s) === "story") {
           const c = stage.summary(s);
@@ -1292,9 +1303,93 @@ function drawAnimatedScene(seg, T, th) {
   ctx.restore();
 }
 
-function drawHud(T, idx, tl, th) {
+
+// ---------- AI pictures: camera moves, crossfades, subtitles ----------
+function drawCam(img, cam, p) {
+  const iw = img.width || img.naturalWidth, ih = img.height || img.naturalHeight;
+  if (!iw || !ih) return;
+  const base = Math.max(LW / iw, LH / ih);
+  let z0 = 1.0, z1 = 1.13, px0 = 0, px1 = 0, py0 = 0, py1 = 0;
+  switch (cam) {
+    case "pull-out": z0 = 1.15; z1 = 1.0; break;
+    case "pan-left": z0 = z1 = 1.14; px0 = 0.5; px1 = -0.5; break;
+    case "pan-right": z0 = z1 = 1.14; px0 = -0.5; px1 = 0.5; break;
+    case "tilt-up": z0 = z1 = 1.14; py0 = 0.5; py1 = -0.5; break;
+    case "tilt-down": z0 = z1 = 1.14; py0 = -0.5; py1 = 0.5; break;
+    case "still": z0 = 1.0; z1 = 1.04; break;
+  }
+  const e = easeInOut(clamp01(p)), z = z0 + (z1 - z0) * e;
+  const w = iw * base * z, h = ih * base * z, sx = w - LW, sy = h - LH;
+  const x = -sx / 2 + (px0 + (px1 - px0) * e) * sx, y = -sy / 2 + (py0 + (py1 - py0) * e) * sy;
+  ctx.drawImage(img, x, y, w, h);
+}
+
+function drawShotScene(seg, T, th) {
+  const s = seg.scene, t = T - seg.start, len = seg.end - seg.start;
+  const alpha = easeOutCubic(t / 0.45) * (1 - easeInOut((t - (len - 0.35)) / 0.35));
+  if (alpha <= 0.002) return;
+  const [ws, we] = speechWindow(seg);
+  const win = shotWindows(s), n = win.length;
+  const bounds = win.map((w, i) => [i === 0 ? 0 : ws + (we - ws) * w.f0, i === n - 1 ? len : ws + (we - ws) * win[i + 1].f0]);
+  let cur = 0;
+  for (let i = 0; i < n; i++) if (t >= bounds[i][0]) cur = i;
+
+  ctx.save();
+  for (let i = Math.max(0, cur - 1); i <= cur; i++) {
+    const [a, b] = bounds[i];
+    const fade = i === 0 ? 1 : easeInOut((t - a) / 0.6);
+    ctx.save();
+    ctx.globalAlpha = alpha * fade;
+    ctx.beginPath(); ctx.rect(0, 0, LW, LH); ctx.clip();
+    drawCam(s.shots[i].img, s.shots[i].cam, (t - a) / Math.max(0.5, b - a + 0.6));
+    ctx.restore();
+  }
+  ctx.globalAlpha = alpha;
+  const vg = ctx.createRadialGradient(LW / 2, LH / 2, LH * 0.45, LW / 2, LH / 2, LH * 1.0);
+  vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(0,0,0,0.38)");
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, LW, LH);
+  const bg = ctx.createLinearGradient(0, LH * 0.58, 0, LH);
+  bg.addColorStop(0, "rgba(0,0,0,0)"); bg.addColorStop(1, "rgba(0,0,0,0.7)");
+  ctx.fillStyle = bg; ctx.fillRect(0, LH * 0.58, LW, LH * 0.42);
+
+  // scene title, first moments only
+  if (s.title) {
+    const p = easeOutCubic((t - 0.1) / 0.6) * (1 - easeInOut((t - 2.6) / 0.6));
+    if (p > 0.01) {
+      let sz = 44; ctx.font = `bold ${sz}px ${SANS}`;
+      while (ctx.measureText(s.title).width > 1000 && sz > 28) { sz -= 2; ctx.font = `bold ${sz}px ${SANS}`; }
+      const tw = ctx.measureText(s.title).width;
+      ctx.save(); ctx.globalAlpha = alpha * p;
+      ctx.fillStyle = "rgba(2,6,23,0.55)"; rrect(LW / 2 - tw / 2 - 26, 56 - (1 - p) * 16, tw + 52, 60, 30); ctx.fill();
+      ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(s.title, LW / 2, 87 - (1 - p) * 16);
+      ctx.restore();
+    }
+  }
+  // subtitles for the current shot, with word-by-word highlight
+  const line = win[cur].line;
+  if (line) {
+    const sws = ws + (we - ws) * win[cur].f0, swe = ws + (we - ws) * win[cur].f1;
+    let L, font;
+    for (const sz of [36, 32, 28, 25]) {
+      font = `${sz}px ${SANS}`;
+      L = layoutWords(line, font, 1040, Math.round(sz * 1.35), "center");
+      if (L.lines.length <= 3) break;
+    }
+    const since = t - (bounds[cur][0] > 0 ? bounds[cur][0] : 0.3);
+    const panelH = L.height + 30, rise = (1 - easeOutCubic(since / 0.45)) * 30, py = LH - 30 - panelH + rise;
+    ctx.globalAlpha = alpha * easeOutCubic(since / 0.3);
+    ctx.fillStyle = "rgba(2,6,23,0.55)"; rrect(90, py, 1100, panelH, 20); ctx.fill();
+    ctx.shadowColor = "rgba(0,0,0,0.5)"; ctx.shadowBlur = 6 * K;
+    drawWords(L, 120, py + 15, font, t, sws, swe, th);
+  }
+  ctx.restore();
+}
+
+function drawHud(T, idx, tl, th, minimal) {
   ctx.save();
   ctx.textBaseline = "middle"; ctx.textAlign = "left";
+  if (!minimal) {
   ctx.font = `600 17px ${SANS}`; ctx.fillStyle = rgba(th.fg, 0.75);
   if ("letterSpacing" in ctx) ctx.letterSpacing = "3px";
   ctx.fillText(`SCENE ${idx + 1} / ${tl.segs.length}`, 48, 44);
@@ -1306,6 +1401,7 @@ function drawHud(T, idx, tl, th) {
   for (let i = 0; i < n; i++) {
     const h = 6 + amp * 44 * (0.35 + 0.65 * Math.abs(Math.sin(T * 8 + i * 0.9)));
     rrect(x0 + i * (bw + gp), cy - h / 2, bw, h, 4); ctx.fill();
+  }
   }
 
   // overall progress
@@ -1323,18 +1419,20 @@ function drawAt(T, tl) {
   let idx = tl.segs.findIndex((sg) => T < sg.end);
   if (idx < 0) idx = tl.segs.length - 1;
   const seg = tl.segs[idx];
-  if (seg.scene.visual === "animation") drawAnimatedScene(seg, T, th);
+  const shotMode = shotsReady(seg.scene);
+  if (shotMode) drawShotScene(seg, T, th);
+  else if (seg.scene.visual === "animation") drawAnimatedScene(seg, T, th);
   else drawSceneContent(seg, T, th);
 
   // accent wipe between scenes
   const t = T - seg.start;
-  if (idx > 0 && t < 0.5) {
+  if (idx > 0 && t < 0.5 && !shotMode) {
     const edge = -0.2 * LW + easeInOut(t / 0.5) * 1.4 * LW, w = 0.32 * LW;
     const lg = ctx.createLinearGradient(edge - w, 0, edge, 0);
     lg.addColorStop(0, rgba(th.accent, 0)); lg.addColorStop(0.75, rgba(th.accent, 0.3)); lg.addColorStop(1, rgba(th.accent, 0));
     ctx.fillStyle = lg; ctx.fillRect(edge - w, 0, w, LH);
   }
-  drawHud(T, idx, tl, th);
+  drawHud(T, idx, tl, th, shotMode);
 }
 
 // ---------- Preview player (voice via <audio>, which iOS plays even on silent) ----------
@@ -1549,9 +1647,13 @@ $("split").onclick = async () => {
   if (!parsed.length) return alert("Paste a script first.");
   if (exporting || generating) return;
   stop();
+  const oldShots = new Map(scenes.map((o) => [o.title + "\u0000" + o.text, o.shots]));
+  parsed.forEach((n) => { const o = oldShots.get(n.title + "\u0000" + n.text); if (o) n.shots = o; });
   scenes = parsed;
   viewT = null;
   $("scenesSection").hidden = false;
+  $("studioSection").hidden = false;
+  renderShots();
   $("status").textContent = "";
   $("result").hidden = true;
   await attachCached(); // reuse voice-over for scenes that haven't changed
@@ -1585,6 +1687,8 @@ if (clearBtn) {
     skipSave = true;
     try { localStorage.removeItem(STATE_KEY); } catch (e) {}
     await idbPrune(new Set());
+    await idbPrune(new Set(), "img");
+    try { localStorage.removeItem("s2v:bible:v1"); } catch (e) {}
     location.reload();
   };
 }
@@ -1603,4 +1707,10 @@ window.addEventListener("pagehide", saveState);
 window.addEventListener("pageshow", redraw);
 
 applyQuality();
+initStudio({
+  getScenes: () => scenes,
+  changed: (light) => { saveSoon(); if (!light) renderSceneList(); redraw(); },
+  idbPut: (k, v) => idbPut(k, v, "img"),
+  idbGet: (k) => idbGet(k, "img"),
+});
 restore().catch((e) => console.error("Restore failed", e));
