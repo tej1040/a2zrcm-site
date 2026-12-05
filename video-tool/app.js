@@ -5,7 +5,7 @@
 import { createStage } from "./stage.js?v=5";
 import { createParallax } from "./parallax.js?v=7";
 import { ambientKinds, drawAmbient } from "./effects.js?v=7";
-import { initStudio, fx, shotsReady, shotWindows, serializeShots, reviveShots, attachImages, pictureNote, renderShots } from "./studio.js?v=7";
+import { cloudSpeak, initStudio, fx, shotsReady, shotWindows, serializeShots, reviveShots, attachImages, pictureNote, renderShots } from "./studio.js?v=8";
 
 const $ = (id) => document.getElementById(id);
 
@@ -331,6 +331,24 @@ function releaseAwake() {
   wakeLock = null;
 }
 
+// Cloud voice (Telugu): the Worker returns WAV; decode at 24 kHz, mono, to match the Kokoro pipeline.
+async function cloudVoice(text, voice) {
+  const parts = await cloudSpeak(text, voice.slice(3));
+  const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const ctx = new OAC(1, 24000, 24000);
+  const chunks = [];
+  for (const p of parts) {
+    const buf = await new Promise((res, rej) => { const r = ctx.decodeAudioData(p, res, rej); if (r && r.then) r.then(res, rej); });
+    const out = new Float32Array(buf.length);
+    for (let c = 0; c < buf.numberOfChannels; c++) { const d = buf.getChannelData(c); for (let i = 0; i < out.length; i++) out[i] += d[i] / buf.numberOfChannels; }
+    chunks.push(resample(out, buf.sampleRate, 24000));
+    chunks.push(new Float32Array(Math.round(24000 * 0.25))); // short pause between chunks
+  }
+  const total = chunks.reduce((n, c) => n + c.length, 0), audio = new Float32Array(total);
+  let o = 0; for (const c of chunks) { audio.set(c, o); o += c.length; }
+  return { audio, sr: 24000 };
+}
+
 async function generateVoice() {
   if (generating || exporting) return;
   generating = true;
@@ -339,8 +357,9 @@ async function generateVoice() {
   let ticker = null;
   try {
     await keepAwake();
-    await ensureModel();
     const voice = $("voice").value;
+    const cloud = voice.startsWith("te:");
+    if (!cloud) await ensureModel();
     $("bar").hidden = false;
     $("bar").value = 0;
     for (let i = 0; i < scenes.length; i++) {
@@ -359,7 +378,7 @@ async function generateVoice() {
       }, 1000);
 
       const narration = [s.title, s.text].filter(Boolean).join(". ");
-      const r = await call({ type: "generate", text: narration, voice }, GENERATE_TIMEOUT);
+      const r = cloud ? await cloudVoice(narration, voice) : await call({ type: "generate", text: narration, voice }, GENERATE_TIMEOUT);
       clearInterval(ticker); ticker = null;
 
       s.audio = r.audio;
