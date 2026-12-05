@@ -3,7 +3,9 @@
 // voice played through an <audio> element, and video export (canvas + voice) to MP4/WebM.
 
 import { createStage } from "./stage.js?v=5";
-import { initStudio, shotsReady, shotWindows, serializeShots, reviveShots, attachImages, pictureNote, renderShots } from "./studio.js?v=6";
+import { createParallax } from "./parallax.js?v=7";
+import { ambientKinds, drawAmbient } from "./effects.js?v=7";
+import { initStudio, fx, shotsReady, shotWindows, serializeShots, reviveShots, attachImages, pictureNote, renderShots } from "./studio.js?v=7";
 
 const $ = (id) => document.getElementById(id);
 
@@ -158,7 +160,7 @@ async function restore() {
   const keep = await attachCached();
   idbPrune(keep);
   await attachImages(scenes);
-  idbPrune(new Set(scenes.flatMap((sc) => (sc.shots || []).map((x) => x.key).filter(Boolean))), "img");
+  idbPrune(new Set(scenes.flatMap((sc) => (sc.shots || []).flatMap((x) => (x.key ? [x.key, x.key + ":d"] : [])))), "img");
   renderSceneList();
   const all = showStages();
   $("status").textContent = all
@@ -1324,6 +1326,18 @@ function drawCam(img, cam, p) {
   ctx.drawImage(img, x, y, w, h);
 }
 
+let parallax = null, parallaxTried = false;
+function drawShotPic(shot, p, T) {
+  if (fx().d3 && shot.depth) {
+    if (!parallaxTried) { parallaxTried = true; try { parallax = createParallax(); } catch (e) { parallax = null; } }
+    if (parallax) {
+      try { const c = parallax.render(shot, shot.cam, p, T, Math.round(LW * K), Math.round(LH * K)); ctx.drawImage(c, 0, 0, LW, LH); return; }
+      catch (e) { console.warn("3D camera failed, using flat camera", e); parallax = null; }
+    }
+  }
+  drawCam(shot.img, shot.cam, p);
+}
+
 function drawShotScene(seg, T, th) {
   const s = seg.scene, t = T - seg.start, len = seg.end - seg.start;
   const alpha = easeOutCubic(t / 0.45) * (1 - easeInOut((t - (len - 0.35)) / 0.35));
@@ -1341,10 +1355,15 @@ function drawShotScene(seg, T, th) {
     ctx.save();
     ctx.globalAlpha = alpha * fade;
     ctx.beginPath(); ctx.rect(0, 0, LW, LH); ctx.clip();
-    drawCam(s.shots[i].img, s.shots[i].cam, (t - a) / Math.max(0.5, b - a + 0.6));
+    drawShotPic(s.shots[i], (t - a) / Math.max(0.5, b - a + 0.6), T);
     ctx.restore();
   }
   ctx.globalAlpha = alpha;
+  if (fx().amb) {
+    const sh = s.shots[cur];
+    if (!sh._fx) sh._fx = ambientKinds([sh.mood, sh.action, sh.loc, win[cur].line].join(" "));
+    drawAmbient(ctx, sh._fx, T, LW, LH, cur * 13 + 5, 1);
+  }
   const vg = ctx.createRadialGradient(LW / 2, LH / 2, LH * 0.45, LW / 2, LH / 2, LH * 1.0);
   vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(0,0,0,0.38)");
   ctx.fillStyle = vg; ctx.fillRect(0, 0, LW, LH);
