@@ -19,7 +19,7 @@ export const STYLES = {
   miniature: ["Indian miniature art", "traditional Indian miniature painting style, fine line work, flat rich colours, gold leaf details, ornate borders omitted"],
 };
 const CAMS = ["push-in", "pull-out", "pan-left", "pan-right", "tilt-up", "tilt-down", "still"];
-const DENSITY = { few: ["Fewer pictures (1 per ~9 s)", 9], normal: ["Normal (1 per ~6 s)", 6], more: ["More pictures (1 per ~4 s)", 4] };
+const DENSITY = { few: ["Fewer pictures (1 per ~9 s)", 9], normal: ["Normal (1 per ~6 s)", 6], more: ["More pictures (1 per ~4 s)", 4], lots: ["Lots: cinematic (1 per ~3 s, about 50 per 2½ min)", 3] };
 
 const DEFAULT_CFG = {
   textMode: "worker", imageMode: "worker",
@@ -290,7 +290,7 @@ function heuristicShots(scene, n) {
 function wantShots(scene) {
   const words = ((scene.title || "") + " " + (scene.text || "")).split(/\s+/).length;
   const secs = words / 2.6, per = DENSITY[cfg.density]?.[1] || 6;
-  return clamp(Math.round(secs / per), 1, 6);
+  return clamp(Math.round(secs / per), 1, per <= 3 ? 14 : 6);
 }
 const findBy = (list, name) => list.find((x) => x.name.trim().toLowerCase() === String(name || "").trim().toLowerCase());
 export function buildPrompt(shot) {
@@ -348,7 +348,7 @@ async function planStory() {
       if (usedAI) {
         try {
           const msg = `Characters: ${charList}\nLocations: ${locList}\nRequested number of shots: ${Math.min(n, sents.length)}\nSCENE ${i + 1}${s.title ? " — " + s.title : ""}\n` + sents.map((x, k) => `[${k + 1}] ${x}`).join("\n");
-          const j = await chatJSON([{ role: "system", content: SYS_SHOTS }, { role: "user", content: msg }], { maxTokens: 1800, temperature: 0.6 });
+          const j = await chatJSON([{ role: "system", content: SYS_SHOTS }, { role: "user", content: msg }], { maxTokens: 3000, temperature: 0.6 });
           if (Array.isArray(j.shots) && j.shots.length) raws = j.shots;
         } catch (e) { console.warn("shot planning failed for scene", i + 1, e); }
       }
