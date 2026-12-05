@@ -5,7 +5,7 @@
 import { createStage } from "./stage.js?v=5";
 import { createParallax } from "./parallax.js?v=7";
 import { ambientKinds, drawAmbient } from "./effects.js?v=7";
-import { cloudSpeak, initStudio, fx, shotsReady, shotWindows, serializeShots, reviveShots, attachImages, pictureNote, renderShots } from "./studio.js?v=8";
+import { cloudSpeak, initStudio, fx, shotsReady, shotWindows, serializeShots, reviveShots, attachImages, pictureNote, renderShots } from "./studio.js?v=9";
 
 const $ = (id) => document.getElementById(id);
 
