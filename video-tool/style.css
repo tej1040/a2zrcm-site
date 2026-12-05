@@ -54,3 +54,5 @@ button.small, label.small { padding: 6px 10px; font-size: .85rem; }
 .shot .err { color: #f87171; font-size: .75rem; margin-top: 4px; }
 .spin { position: absolute; width: 26px; height: 26px; border: 3px solid #334155; border-top-color: #3b82f6; border-radius: 50%; animation: sp 0.9s linear infinite; }
 @keyframes sp { to { transform: rotate(360deg); } }
+.chk { flex-direction: row; align-items: center; gap: 8px; color: #e2e8f0; min-width: 240px; }
+input[type=checkbox] { width: auto; }
