@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Script to Video</title>
-  <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
   <main>
@@ -33,6 +33,14 @@
             <option value="am_michael">Michael (male)</option>
             <option value="bf_emma">Emma (British female)</option>
             <option value="bm_george">George (British male)</option>
+            <optgroup label="Telugu (cloud voice, needs your Worker + Sarvam key)">
+              <option value="te:kavya">తెలుగు: Kavya (female)</option>
+              <option value="te:ritu">తెలుగు: Ritu (female)</option>
+              <option value="te:priya">తెలుగు: Priya (female)</option>
+              <option value="te:shubh">తెలుగు: Shubh (male)</option>
+              <option value="te:aditya">తెలుగు: Aditya (male)</option>
+              <option value="te:rahul">తెలుగు: Rahul (male)</option>
+            </optgroup>
           </select>
         </label>
         <label>Theme
@@ -57,6 +65,7 @@
     <section id="studioSection" hidden>
       <h2>3. AI pictures <span class="tag">recommended</span></h2>
       <p class="hint">An AI reads your whole script, writes a character and place sheet (skin tone, clothes, jewellery, props…), plans camera shots, and paints one picture per shot. The video then moves a camera over those pictures with your voice and subtitles. Without AI the tool falls back to the simple built-in cartoon scenes.</p>
+      <div id="aiQuota" class="quota"></div>
       <details id="aiSettings" open>
         <summary>Connect AI</summary>
         <div class="row">
@@ -118,6 +127,6 @@
       </div>
     </section>
   </main>
-  <script type="module" src="app.js?v=7"></script>
+  <script type="module" src="app.js?v=8"></script>
 </body>
 </html>
