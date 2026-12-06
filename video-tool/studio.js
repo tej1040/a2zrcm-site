@@ -61,6 +61,7 @@ export function shotWindows(scene) {
 export function shotsReady(scene) {
   return scene.visual === "animation" && !!(scene.shots && scene.shots.length) && scene.shots.every((s) => s.img);
 }
+export function setFormat(f) { cfg.format = f; }
 export const fx = () => ({ d3: !!cfg.fx3d, amb: !!cfg.fxAmbient });
 export const serializeShots = (scene) => (scene.shots || []).map(({ from, chars, loc, shot, action, mood, cam, prompt, custom, seed, key, dirty }) => ({ from, chars, loc, shot, action, mood, cam, prompt, custom: !!custom, seed, key: key || null, dirty: !!dirty }));
 export function reviveShots(raw) {
@@ -302,7 +303,7 @@ export function buildPrompt(shot) {
   const chars = (shot.chars || []).map((n) => findBy(bible.characters, n)).filter(Boolean);
   const loc = findBy(bible.locations, shot.loc);
   const cap = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
-  const tail = "16:9 widescreen composition, no text, no captions, no watermark";
+  const tail = (cfg.format === "tall" ? "vertical 9:16 portrait composition, subject centered and fully in frame" : "16:9 widescreen composition") + ", no text, no captions, no watermark";
   for (const n of [360, 260, 170]) {
     const parts = cfg.lock ? [
       // continuity: the fixed place and the fixed people come first, where the picture AI pays most attention
