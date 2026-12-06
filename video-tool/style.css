@@ -64,3 +64,5 @@ input[type=checkbox] { width: auto; }
 .quota .qbar i.hot { background: #f59e0b; }
 .quota .qnote { color: #94a3b8; font-size: .75rem; line-height: 1.5; }
 .quota a { color: #60a5fa; }
+canvas.tall { max-width: 380px; margin: 0 auto; }
+video { max-height: 85vh; }
