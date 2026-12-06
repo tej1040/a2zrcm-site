@@ -11,6 +11,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 
 export const STYLES = {
   cinematic: ["Cinematic live-action", "cinematic photorealistic film still, dramatic lighting, shallow depth of field, rich colour grading, 35mm lens, highly detailed"],
+  glossy: ["Glossy 3D character animation (reel look)", "ultra-detailed glossy 3D animated film render, smooth stylized characters with big expressive eyes and clean skin shading, vivid saturated colours, soft studio lighting, crisp sharp clean background with clear details, shallow depth of field, premium feature-film 3D animation quality"],
   pixar: ["3D animated movie", "3D animated feature film style, soft global illumination, expressive characters, vibrant colours, highly detailed, polished render"],
   storybook: ["Storybook illustration", "hand-painted storybook illustration, warm gouache textures, gentle colours, whimsical, detailed backgrounds"],
   anime: ["Anime film", "high-quality anime film still, detailed background art, soft cel shading, cinematic lighting, painterly sky"],
@@ -26,7 +27,7 @@ const DEFAULT_CFG = {
   workerUrl: "https://story-ai.tejeshbammidi-tb.workers.dev", token: "",
   tBase: "https://generativelanguage.googleapis.com/v1beta/openai", tKey: "", tModel: "gemini-2.5-flash",
   iBase: "https://api.openai.com/v1", iKey: "", iModel: "gpt-image-1", iSize: "1536x1024",
-  style: "cinematic", styleExtra: "", density: "normal", fx3d: true, fxAmbient: true,
+  style: "cinematic", styleExtra: "", density: "normal", fx3d: true, fxAmbient: true, lock: true,
 };
 let cfg = { ...DEFAULT_CFG };
 let bible = { characters: [], locations: [] };
@@ -269,6 +270,10 @@ Rules:
 - Include every named or recurring character (max 8) and every distinct place (max 8: setting, architecture, lighting, season, key objects, background landmarks).
 - Describe appearance only, not actions or story.
 - The script may be in any language (Telugu, Hindi, ...). ALWAYS write names' looks and all descriptions in English; keep character names as written.`;
+const LOCK_BIBLE = `
+CONTINUITY MODE (important): every character keeps ONE fixed outfit, hairstyle, hair colour, skin tone and accessories for the WHOLE film, even across scenes, so the same person is drawn identically every time. Start each look with the most identifying features first (hair colour and style, skin tone, outfit colours). Use at most 4 places, and prefer fewer: reuse the same place for several scenes when the story allows, and describe its fixed layout, wall and furniture colours, windows, lighting and key objects so every picture of it matches.`;
+const LOCK_SHOTS = `
+CONTINUITY MODE: stay inside the scene's single location, use only characters from the list (never invent new ones), keep each person's outfit unchanged, and vary only pose, expression, camera angle and action.`;
 const SYS_SHOTS = `You are a film director planning shots for an animated story video. The script may be in any language; write every field you return (except the quoted spoken line, if any) in English. Return ONLY one JSON object, no commentary:
 {"shots":[{"from":1,"chars":["Name"],"loc":"Location name","shot":"wide establishing shot","action":"what is visibly happening, concrete and drawable","mood":"light, time of day, atmosphere","cam":"push-in"}]}
 Rules:
@@ -297,15 +302,21 @@ export function buildPrompt(shot) {
   const chars = (shot.chars || []).map((n) => findBy(bible.characters, n)).filter(Boolean);
   const loc = findBy(bible.locations, shot.loc);
   const cap = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
-  for (const n of [320, 220, 150]) {
-    const parts = [
+  const tail = "16:9 widescreen composition, no text, no captions, no watermark";
+  for (const n of [360, 260, 170]) {
+    const parts = cfg.lock ? [
+      // continuity: the fixed place and the fixed people come first, where the picture AI pays most attention
+      loc ? `Setting (identical in every picture): ${cap(loc.look, n)}` : shot.loc,
+      chars.map((c) => `${c.name} (identical design, same outfit): ${cap(c.look, n)}`).join("; "),
+      `${shot.shot}: ${shot.action}`, shot.mood, styleText(),
+      "same character design and same room in every frame, consistent", tail,
+    ] : [
       styleText(), shot.shot, shot.action,
       chars.map((c) => `${c.name}: ${cap(c.look, n)}`).join("; "),
-      loc ? `Setting: ${cap(loc.look, n)}` : shot.loc, shot.mood,
-      "16:9 widescreen composition, no text, no captions, no watermark",
-    ].filter(Boolean);
-    const p = parts.join(". ");
-    if (p.length <= 1900 || n === 150) return cap(p, 1950);
+      loc ? `Setting: ${cap(loc.look, n)}` : shot.loc, shot.mood, tail,
+    ];
+    const p = parts.filter(Boolean).join(". ");
+    if (p.length <= 1900 || n === 170) return cap(p, 1950);
   }
 }
 function newShot(raw, i, scene) {
@@ -329,7 +340,7 @@ async function planStory() {
     if (usedAI) {
       setStatus("Reading your whole script and designing characters and places…");
       try {
-        const j = await chatJSON([{ role: "system", content: SYS_BIBLE + `\nVisual style of the film: ${styleText()}.` }, { role: "user", content: full }], { maxTokens: 3000, temperature: 0.4 });
+        const j = await chatJSON([{ role: "system", content: SYS_BIBLE + (cfg.lock ? LOCK_BIBLE : "") + `\nVisual style of the film: ${styleText()}.` }, { role: "user", content: full }], { maxTokens: 3000, temperature: 0.4 });
         bible.characters = (j.characters || []).filter((c) => c && c.name && c.look).slice(0, 8).map((c) => ({ name: String(c.name), look: String(c.look), photo: "" }));
         bible.locations = (j.locations || []).filter((c) => c && c.name && c.look).slice(0, 8).map((c) => ({ name: String(c.name), look: String(c.look) }));
       } catch (e) { usedAI = false; setStatus("The text AI failed (" + e.message + "). Using a simple plan instead, you can still edit everything."); await sleep(1500); }
@@ -348,7 +359,7 @@ async function planStory() {
       if (usedAI) {
         try {
           const msg = `Characters: ${charList}\nLocations: ${locList}\nRequested number of shots: ${Math.min(n, sents.length)}\nSCENE ${i + 1}${s.title ? " — " + s.title : ""}\n` + sents.map((x, k) => `[${k + 1}] ${x}`).join("\n");
-          const j = await chatJSON([{ role: "system", content: SYS_SHOTS }, { role: "user", content: msg }], { maxTokens: 3000, temperature: 0.6 });
+          const j = await chatJSON([{ role: "system", content: SYS_SHOTS + (cfg.lock ? LOCK_SHOTS : "") }, { role: "user", content: msg }], { maxTokens: 3000, temperature: 0.6 });
           if (Array.isArray(j.shots) && j.shots.length) raws = j.shots;
         } catch (e) { console.warn("shot planning failed for scene", i + 1, e); }
       }
@@ -557,6 +568,7 @@ export function initStudio(d) {
   fill("aiStyle", STYLES, "style"); fill("aiDensity", DENSITY, "density");
   $("aiStyleExtra").value = cfg.styleExtra; $("aiStyleExtra").oninput = (e) => { cfg.styleExtra = e.target.value; saveCfg(); };
   renderFields(); renderBible(); renderQuota();
+  const cl = $("aiLock"); if (cl) { cl.checked = !!cfg.lock; cl.onchange = () => { cfg.lock = cl.checked; saveCfg(); }; }
   const c3 = $("fx3d"), ca = $("fxAmbient");
   c3.checked = !!cfg.fx3d; ca.checked = !!cfg.fxAmbient;
   c3.onchange = () => { cfg.fx3d = c3.checked; saveCfg(); deps.changed(true); if (cfg.fx3d && !busy) addDepth(allShots()); };
