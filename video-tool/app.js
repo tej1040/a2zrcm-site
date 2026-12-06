@@ -5,7 +5,7 @@
 import { createStage } from "./stage.js?v=5";
 import { createParallax } from "./parallax.js?v=7";
 import { ambientKinds, drawAmbient } from "./effects.js?v=7";
-import { cloudSpeak, initStudio, fx, shotsReady, shotWindows, serializeShots, reviveShots, attachImages, pictureNote, renderShots } from "./studio.js?v=10";
+import { setFormat, cloudSpeak, initStudio, fx, shotsReady, shotWindows, serializeShots, reviveShots, attachImages, pictureNote, renderShots } from "./studio.js?v=11";
 
 const $ = (id) => document.getElementById(id);
 
@@ -62,6 +62,7 @@ function saveState() {
       theme: $("theme").value,
       voice: $("voice").value,
       quality: $("quality").value,
+      format: $("format").value,
       scenes: scenes.map((sc) => ({ title: sc.title, text: sc.text, visual: sc.visual, motif: sc.motif || "", shots: serializeShots(sc) })),
     }));
   } catch (e) { /* private mode or quota: ignore */ }
@@ -145,7 +146,9 @@ async function restore() {
   $("script").value = st.script || "";
   if (THEMES[st.theme]) $("theme").value = st.theme;
   if ([...$("voice").options].some((o) => o.value === st.voice)) $("voice").value = st.voice;
-  if (st.quality === "1080" || st.quality === "720") { $("quality").value = st.quality; applyQuality(); }
+  if (st.quality === "1080" || st.quality === "720") $("quality").value = st.quality;
+  if (st.format === "tall" || st.format === "wide") $("format").value = st.format;
+  applyQuality();
   if (!Array.isArray(st.scenes) || !st.scenes.length) return;
 
   scenes = st.scenes.map((s) => ({
@@ -349,9 +352,10 @@ async function cloudVoice(text, voice) {
   return { audio, sr: 24000 };
 }
 
+let voiceWanted = false;
 async function generateVoice() {
   if (generating || exporting) return;
-  generating = true;
+  generating = true; voiceWanted = true;
   stop();
   $("generate").disabled = true;
   let ticker = null;
@@ -390,6 +394,7 @@ async function generateVoice() {
     $("bar").value = 1;
     // Sanity check: a silent result means the voice engine produced nothing usable.
     const peak = Math.max(...scenes.map((s) => peakOf(s.audio)));
+    voiceWanted = false;
     $("status").textContent = peak < 0.01
       ? "Warning: the generated voice is silent. Try another voice, or reload and generate again."
       : "Voice-over ready. Press Play to preview, then export the video below.";
@@ -487,7 +492,8 @@ function ampAt(tl, T) {
 }
 
 // ---------- Animated renderer (drawn in a 1280x720 logical space) ----------
-const LW = 1280, LH = 720;
+let LW = 1280, LH = 720; // 1280x720 (wide) or 720x1280 (tall / vertical for Reels and Shorts)
+const isTall = () => LH > LW;
 const SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
 const SERIF = 'Georgia, "Times New Roman", serif';
 const canvas = $("stage");
@@ -496,6 +502,10 @@ let K = 1; // canvas pixels per logical unit
 
 function applyQuality() {
   K = $("quality").value === "1080" ? 1.5 : 1;
+  const tall = $("format") && $("format").value === "tall";
+  LW = tall ? 720 : 1280; LH = tall ? 1280 : 720;
+  canvas.classList.toggle("tall", tall);
+  setFormat(tall ? "tall" : "wide");
   canvas.width = Math.round(LW * K);
   canvas.height = Math.round(LH * K);
 }
@@ -1297,7 +1307,7 @@ function drawAnimatedScene(seg, T, th) {
   if (s.title) {
     let sz = 46;
     ctx.font = `bold ${sz}px ${SANS}`;
-    while (ctx.measureText(s.title).width > 1000 && sz > 28) { sz -= 2; ctx.font = `bold ${sz}px ${SANS}`; }
+    while (ctx.measureText(s.title).width > LW - 80 && sz > 28) { sz -= 2; ctx.font = `bold ${sz}px ${SANS}`; }
     const p = easeOutCubic((t - 0.1) / 0.6);
     const tw = ctx.measureText(s.title).width;
     ctx.save();
@@ -1395,7 +1405,7 @@ function drawShotScene(seg, T, th) {
     const p = easeOutCubic((t - 0.1) / 0.6) * (1 - easeInOut((t - 2.6) / 0.6));
     if (p > 0.01) {
       let sz = 44; ctx.font = `bold ${sz}px ${SANS}`;
-      while (ctx.measureText(s.title).width > 1000 && sz > 28) { sz -= 2; ctx.font = `bold ${sz}px ${SANS}`; }
+      while (ctx.measureText(s.title).width > LW - 80 && sz > 28) { sz -= 2; ctx.font = `bold ${sz}px ${SANS}`; }
       const tw = ctx.measureText(s.title).width;
       ctx.save(); ctx.globalAlpha = alpha * p;
       ctx.fillStyle = "rgba(2,6,23,0.55)"; rrect(LW / 2 - tw / 2 - 26, 56 - (1 - p) * 16, tw + 52, 60, 30); ctx.fill();
@@ -1411,13 +1421,14 @@ function drawShotScene(seg, T, th) {
     let L, font;
     for (const sz of [36, 32, 28, 25]) {
       font = `${sz}px ${SANS}`;
-      L = layoutWords(line, font, 1040, Math.round(sz * 1.35), "center");
-      if (L.lines.length <= 3) break;
+      L = layoutWords(line, font, LW - 240, Math.round(sz * 1.35), "center");
+      if (L.lines.length <= (isTall() ? 5 : 3)) break;
     }
     const since = t - (bounds[cur][0] > 0 ? bounds[cur][0] : 0.3);
-    const panelH = L.height + 30, rise = (1 - easeOutCubic(since / 0.45)) * 30, py = LH - 30 - panelH + rise;
+    const bottom = isTall() ? 250 : 30; // vertical video: keep captions above the Reels / Shorts buttons
+    const panelH = L.height + 30, rise = (1 - easeOutCubic(since / 0.45)) * 30, py = LH - bottom - panelH + rise;
     ctx.globalAlpha = alpha * easeOutCubic(since / 0.3);
-    ctx.fillStyle = "rgba(2,6,23,0.55)"; rrect(90, py, 1100, panelH, 20); ctx.fill();
+    ctx.fillStyle = "rgba(2,6,23,0.55)"; rrect(90, py, LW - 180, panelH, 20); ctx.fill();
     ctx.shadowColor = "rgba(0,0,0,0.5)"; ctx.shadowBlur = 6 * K;
     drawWords(L, 120, py + 15, font, t, sws, swe, th);
   }
@@ -1459,7 +1470,7 @@ function drawAt(T, tl) {
   const seg = tl.segs[idx];
   const shotMode = shotsReady(seg.scene);
   if (shotMode) drawShotScene(seg, T, th);
-  else if (seg.scene.visual === "animation") drawAnimatedScene(seg, T, th);
+  else if (seg.scene.visual === "animation" && !isTall()) drawAnimatedScene(seg, T, th); // the cartoon engine is widescreen only
   else drawSceneContent(seg, T, th);
 
   // accent wipe between scenes
@@ -1714,6 +1725,7 @@ $("voice").onchange = async () => {
 };
 $("theme").onchange = () => { saveSoon(); redraw(); };
 $("quality").onchange = () => { applyQuality(); saveSoon(); redraw(); };
+$("format").onchange = () => { applyQuality(); saveSoon(); redraw(); };
 
 $("play").onclick = play;
 $("stop").onclick = () => stop();
@@ -1738,6 +1750,8 @@ document.addEventListener("visibilitychange", () => {
     if (exporting) hiddenDuringExport = true;
   } else {
     if (generating || exporting) keepAwake();
+    // The phone may have frozen the page while it was in the background: pick the voice-over up where it stopped.
+    else if (voiceWanted) { $("status").textContent = "Welcome back: continuing the voice-over from where it stopped…"; generateVoice(); }
     redraw();
   }
 });
